@@ -3,7 +3,7 @@ project(OpenLA CXX)
 set(CMAKE_CXX_STANDARD 17)
 
 # Hooks go through Mod Loader's ShadowHook (exported by libmodloader.so, already loaded when it loads this plugin)
-set(ML ${CMAKE_CURRENT_LIST_DIR}/../../modloader-android CACHE PATH "modloader-android checkout, built")
+set(ML ${CMAKE_CURRENT_LIST_DIR}/../modloader-android CACHE PATH "modloader-android checkout, built")
 set(SH ${ML}/third_party/shadowhook/shadowhook/src/main/cpp)
 add_library(modloader SHARED IMPORTED)
 set_target_properties(modloader PROPERTIES IMPORTED_LOCATION ${ML}/build/libmodloader.so)

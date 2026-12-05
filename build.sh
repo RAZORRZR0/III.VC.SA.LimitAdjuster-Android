@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds build/libIII.VC.SA.LimitAdjuster.so. Needs a built modloader-android checkout (it links against
-# libmodloader.so): ML=/path/to/modloader-android, default ../../modloader-android.
+# libmodloader.so): ML=/path/to/modloader-android, default ../modloader-android.
 set -e
 cd "$(dirname "$0")"
 NDK=${ANDROID_NDK:-$HOME/Library/Android/sdk/ndk/27.3.13750724}
