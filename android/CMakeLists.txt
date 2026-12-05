@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.22)
+project(OpenLA CXX)
+set(CMAKE_CXX_STANDARD 17)
+
+# Hooks go through Mod Loader's ShadowHook (exported by libmodloader.so, already loaded when it loads this plugin)
+set(ML ${CMAKE_CURRENT_LIST_DIR}/../../modloader-android CACHE PATH "modloader-android checkout, built")
+set(SH ${ML}/third_party/shadowhook/shadowhook/src/main/cpp)
+add_library(modloader SHARED IMPORTED)
+set_target_properties(modloader PROPERTIES IMPORTED_LOCATION ${ML}/build/libmodloader.so)
+
+add_library(OpenLA SHARED src/main.cpp)
+set_target_properties(OpenLA PROPERTIES OUTPUT_NAME III.VC.SA.LimitAdjuster)
+target_include_directories(OpenLA PRIVATE ${SH}/include ${SH}/third_party/xdl)
+target_compile_options(OpenLA PRIVATE -fvisibility=hidden)
+target_link_libraries(OpenLA modloader log)
+target_link_options(OpenLA PRIVATE -Wl,-z,max-page-size=16384)

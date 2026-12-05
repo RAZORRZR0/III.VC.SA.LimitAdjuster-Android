@@ -1,3 +1,51 @@
+Open Limit Adjuster for Android
+==============================
+
+This fork adds a port to **GTA San Andreas for Android, version 2.11** (classic, `com.rockstargames.gtasa`, arm64-v8a),
+in `android/`. It is a native plugin for [Mod Loader for Android](https://github.com/RAZORRZR0/modloader-android).
+The PC versions below are unchanged.
+
+### Installing (Android)
+
+Put `libIII.VC.SA.LimitAdjuster.so` in a folder under `modloader/` (for example `modloader/LimitAdjuster/`). At the
+first start it writes `III.VC.SA.LimitAdjuster.ini` next to it, which can also be edited in game (Options → Mod Loader →
+Mods). Changes apply at the next start. The log is in logcat, tag `OpenLA`.
+
+### What it adjusts (Android)
+
+The pools of `[SALIMITS]`, with the same keys and values as the PC version (`unlimited`, a number, `0`):
+
+| Key | 2.11 | unlimited |
+|---|---|---|
+| PtrNodeSingle, PtrNodeDouble | 75000, 6000 | 1000000, 200000 |
+| EntryInfoNode | 500 | 200000 |
+| Buildings, Dummys | 14000, 3500 | 32767 |
+| Objects | 350 | 20000 |
+| ColModel | 10150 | 100000 |
+| Task, Event | 500, 200 | 50000, 20000 |
+| PointRoute, PatrolRoute, NodeRoute, TaskAllocator, PedAttractors | 64, 32, 64, 16, 64 | 4096 |
+
+The pools are created empty by `CPools::Initialise`; right after it the plugin gives each one new storage of the
+set size, so nothing moves. Only the slots that are used take memory. Pools only grow, and a pool another mod already
+changed is left alone. Saves made with more Objects need them again to load.
+
+Not ported yet: Peds, PedIntelligence and Vehicles (the PC version's replay guard is x86 code), and the other limits
+(model stores, render lists, streaming memory, effects, water, script space). Their keys are ignored.
+
+Every game address comes from an exported symbol of `libGame.so`. The pool element sizes are those of 2.11, so the
+plugin checks the library's build id and leaves any other build alone.
+
+### Building (Android)
+
+Needs the Android NDK (r27), CMake with Ninja, and a built modloader-android checkout:
+
+```sh
+ML=/path/to/modloader-android android/build.sh    # android/build/libIII.VC.SA.LimitAdjuster.so
+```
+
+Android port by [RAZORRZR0](https://github.com/RAZORRZR0), based on the PC adjuster by ThirteenAG, LINK/2012 and
+contributors (MIT, see `LICENSE`).
+
 Open Limit Adjuster
 ==============================
 
