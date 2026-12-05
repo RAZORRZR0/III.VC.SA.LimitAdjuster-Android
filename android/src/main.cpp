@@ -18,7 +18,10 @@
 #include <utility>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <dirent.h>
 #include <string>
+#include <vector>
 #include <shadowhook.h>
 #include <xdl.h>
 
@@ -450,6 +453,191 @@ namespace
         }
     }
 
+    // ---- IPL files with instances (EntityIpl) ----
+    // Each IPL file read by CFileLoader::LoadScene (the gta.dat ones, and those mods add) gets an index array of its
+    // entities, kept in a static table of 40 pointers; CIplStore::GetNewIplEntityIndexArray has no bound check, and
+    // past 40 it overwrites gCdImageNames (the next model load crashes on a garbage image name). The collision cache
+    // (CColAccel) also counts the entities of each such file, in m_iSectionSize, a heap array of 64 ints that
+    // startCache allocates and that neither the cache build nor the cinfo.bin load bounds. The five functions that use
+    // the table load its address with an adrp/add pair, pointed here at a bigger table; startCache's allocation size
+    // is a "mov w0, #0x100" before its first operator new[], raised to match.
+    const uint32_t kIplTableVanilla = 40, kIplSectionsVanilla = 64, kIplCeiling = 4096;
+    int32_t iplSetting = -1;
+    uint32_t iplCapacity;
+    void* iplTable[kIplCeiling];
+    int32_t* iplCount;
+    int (*NewIplArray_orig)(int);
+
+    int NewIplArray(int entities)
+    {
+        if ((uint32_t)*iplCount >= iplCapacity)
+        {
+            LOG("EntityIpl: more than %u IPL files with instances; raise EntityIpl", iplCapacity);
+            abort();
+        }
+        return NewIplArray_orig(entities);
+    }
+
+    // the address an "adrp xN; add xN, xN, #imm" pair at p builds, or 0 if p isn't such a pair
+    uintptr_t AdrpAdd(const uint32_t* p)
+    {
+        uint32_t a = p[0], b = p[1], rd = a & 31;
+        if ((a & 0x9f000000) != 0x90000000 || (b & 0xffc00000) != 0x91000000 || (b & 31) != rd || ((b >> 5) & 31) != rd)
+            return 0;
+        int64_t pages = (int64_t)((((a >> 5) & 0x7ffff) << 2) | ((a >> 29) & 3)) << 43 >> 43;   // signed 21 bits
+        return ((uintptr_t)p & ~(uintptr_t)0xfff) + (pages << 12) + ((b >> 10) & 0xfff);
+    }
+
+    bool WriteCode(uint32_t* p, const uint32_t* code, size_t n)
+    {
+        long page = sysconf(_SC_PAGESIZE);
+        auto start = (uintptr_t)p & ~(uintptr_t)(page - 1);
+        if (mprotect((void*)start, page * 2, PROT_READ | PROT_WRITE | PROT_EXEC)) return false;
+        memcpy(p, code, n * 4);
+        __builtin___clear_cache((char*)p, (char*)(p + n));
+        mprotect((void*)start, page * 2, PROT_READ | PROT_EXEC);
+        return true;
+    }
+
+    void SetupIpl()
+    {
+        if (iplSetting == 0) return;
+        iplCapacity = std::max(kIplSectionsVanilla, iplSetting < 0 ? kIplCeiling : std::min<uint32_t>(iplSetting, kIplCeiling));
+        const char* users[] = { "_ZN9CIplStore25GetNewIplEntityIndexArrayEi", "_ZN9CIplStore22GetIplEntityIndexArrayEi",
+                                "_ZN9CIplStore7LoadIplEiPhi", "_ZN9CIplStore18LoadIplBoundingBoxEiPhi",
+                                "_ZN9CIplStore8ShutdownEv" };
+        // the table is where GetNewIplEntityIndexArray stores the new array: its only adrp/add pair
+        size_t size = 0;
+        auto f = (const uint32_t*)xdl_sym(g_game, users[0], &size);
+        uintptr_t table = 0;
+        for (size_t i = 0; f && i + 1 < size / 4; i++)
+            if (uintptr_t t = AdrpAdd(f + i)) { if (table) { table = 0; break; } table = t; }
+        if (!table) { LOG("EntityIpl: table not found, left as it is"); return; }
+
+        std::vector<uint32_t*> sites;
+        for (auto name : users)
+        {
+            auto p = (uint32_t*)xdl_sym(g_game, name, &size);
+            int found = 0;
+            for (size_t i = 0; p && i + 1 < size / 4; i++)
+                if (AdrpAdd(p + i) == table) { sites.push_back(p + i); found++; }
+            if (found != 1) { LOG("EntityIpl: %s uses the table %d times, left as it is", name, found); return; }
+        }
+        auto ours = (uintptr_t)iplTable;
+        for (auto p : sites)
+        {
+            int64_t d = (int64_t)(ours >> 12) - (int64_t)((uintptr_t)p >> 12);
+            if (d < -(1 << 20) || d >= (1 << 20)) { LOG("EntityIpl: new table out of adrp range, left as it is"); return; }
+        }
+        // the count is the int GetNewIplEntityIndexArray loads: "ldrsw x8, [xN, #imm]" from an adrp page
+        iplCount = nullptr;
+        for (size_t i = 0; i + 1 < size / 4 && f; i++)
+        {
+            uint32_t a = f[i];
+            if ((a & 0x9f000000) != 0x90000000) continue;
+            for (size_t j = i + 1; j < size / 4 && j < i + 4; j++)
+                if ((f[j] & 0xffc00000) == 0xb9800000 && ((f[j] >> 5) & 31) == (a & 31))   // ldrsw xT, [xN, #imm*4]
+                {
+                    int64_t pages = (int64_t)((((a >> 5) & 0x7ffff) << 2) | ((a >> 29) & 3)) << 43 >> 43;
+                    iplCount = (int32_t*)(((uintptr_t)(f + i) & ~(uintptr_t)0xfff) + (pages << 12) + ((f[j] >> 10) & 0xfff) * 4);
+                }
+        }
+        if (!iplCount) { LOG("EntityIpl: count not found, left as it is"); return; }
+
+        // startCache: the first "mov w0, #0x100" (operator new[] of m_iSectionSize)
+        auto sc = (uint32_t*)xdl_sym(g_game, "_ZN9CColAccel10startCacheEv", &size);
+        uint32_t* movSize = nullptr;
+        for (size_t i = 0; sc && i < size / 4; i++)
+            if (sc[i] == 0x52802000) { movSize = sc + i; break; }      // mov w0, #0x100
+        if (!movSize) { LOG("EntityIpl: collision cache allocation not found, left as it is"); return; }
+
+        memcpy(iplTable, (void*)table, kIplTableVanilla * sizeof(void*));
+        for (auto p : sites)
+        {
+            uint32_t code[2] = { 0, (p[1] & 0xffc003ff) | (uint32_t)((ours & 0xfff) << 10) };
+            int64_t pages = (int64_t)(ours >> 12) - (int64_t)((uintptr_t)p >> 12);
+            code[0] = 0x90000000u | ((uint32_t)(pages & 3) << 29) | ((uint32_t)((pages >> 2) & 0x7ffff) << 5) | (p[0] & 31);
+            if (!WriteCode(p, code, 2)) { LOG("EntityIpl: cannot write code"); abort(); }   // half-moved table
+        }
+        uint32_t mov = 0x52800000 | ((iplCapacity * 4) << 5);         // mov w0, #capacity*4
+        if (!WriteCode(movSize, &mov, 1)) LOG("EntityIpl: collision cache left at %u sections", kIplSectionsVanilla);
+        Hook("_ZN9CIplStore25GetNewIplEntityIndexArrayEi", NewIplArray, &NewIplArray_orig);
+        LOG("EntityIpl: %u -> %u", kIplTableVanilla, iplCapacity);
+    }
+
+    // ---- collision cache (cinfo.bin) ----
+    // CColAccel::startCache replays cinfo.bin, the collision and IPL data an earlier start saved, when the file exists
+    // and bDontBuildPaths is set. It is only right for the exact map data that wrote it: after map mods are added,
+    // changed or removed it overruns its arrays and the game crashes while loading. The cache is keyed here on every
+    // file of the modloader folder (name, size, time) and of the game folder's data/: when the key differs, the flag
+    // is cleared for that call so the game builds the cache again, and endCache's new file gets the new key.
+    char modsDir[512], cacheKeyPath[512];        // plain arrays: no dynamic initializer to run after the constructor
+    uint64_t cacheKey;
+    bool* cacheFlag;
+    void (*startCache_orig)();
+    void (*endCache_orig)();
+
+    uint64_t g_hash;
+    void HashTree(const std::string& dir, size_t root)
+    {
+        DIR* d = opendir(dir.c_str());
+        if (!d) return;
+        std::vector<std::string> names;
+        while (dirent* e = readdir(d))
+        {
+            size_t len = strlen(e->d_name);
+            bool log = len > 4 && !strcasecmp(e->d_name + len - 4, ".log");
+            if (e->d_name[0] != '.' && !log && strcasecmp(e->d_name, "cinfo.key")) names.push_back(e->d_name);   // skips .data, .profiles
+        }
+        closedir(d);
+        std::sort(names.begin(), names.end());
+        for (auto& n : names)
+        {
+            std::string path = dir + "/" + n;
+            struct stat st;
+            if (stat(path.c_str(), &st)) continue;
+            if (S_ISDIR(st.st_mode)) { HashTree(path, root); continue; }
+            uint64_t parts[2] = { (uint64_t)st.st_size, (uint64_t)st.st_mtime };
+            for (char c : path.substr(root)) g_hash = (g_hash ^ (uint8_t)tolower((unsigned char)c)) * 0x100000001b3ull;
+            for (size_t i = 0; i < sizeof parts; i++) g_hash = (g_hash ^ ((uint8_t*)parts)[i]) * 0x100000001b3ull;
+        }
+    }
+
+    void startCache()
+    {
+        g_hash = 0xcbf29ce484222325ull;
+        std::string mods = modsDir;
+        HashTree(mods, mods.size());
+        auto game = mods.substr(0, mods.rfind('/'));
+        HashTree(game + "/data", game.size());
+        cacheKey = g_hash;
+        uint64_t saved = 0;
+        if (FILE* f = fopen(cacheKeyPath, "rb")) { if (fread(&saved, sizeof saved, 1, f) != 1) saved = 0; fclose(f); }
+        if (saved == cacheKey || !*cacheFlag) return startCache_orig();
+        LOG("collision cache: map files changed, building it again");
+        *cacheFlag = false;
+        startCache_orig();
+        *cacheFlag = true;
+    }
+
+    void endCache()
+    {
+        endCache_orig();
+        if (FILE* f = fopen(cacheKeyPath, "wb")) { fwrite(&cacheKey, sizeof cacheKey, 1, f); fclose(f); }
+    }
+
+    void SetupCache()
+    {
+        const char* dir = getenv("ML_PLUGIN_DIR");
+        cacheFlag = (bool*)xdl_sym(g_game, "bDontBuildPaths", nullptr);
+        if (!dir || !cacheFlag) { LOG("collision cache: not checked"); return; }
+        snprintf(cacheKeyPath, sizeof cacheKeyPath, "%s/cinfo.key", dir);
+        snprintf(modsDir, sizeof modsDir, "%s", dir);
+        if (char* slash = strrchr(modsDir, '/')) *slash = 0;    // <game>/modloader
+        Hook("_ZN9CColAccel10startCacheEv", startCache, &startCache_orig);
+        Hook("_ZN9CColAccel8endCacheEv", endCache, &endCache_orig);
+    }
+
     template<class F> void Hook(const char* name, F* repl, F** orig)
     {
         if (!shadowhook_hook_sym_name(kGame, name, (void*)repl, (void**)orig))
@@ -515,7 +703,9 @@ namespace
         "WeaponModels = unlimited\n"
         "ClumpModels = unlimited\n"
         "VehicleModels = unlimited\n"
-        "PedModels = unlimited\n";
+        "PedModels = unlimited\n"
+        "; IPL files with instances (gta.dat's and those map mods add); the game holds 40. Up to 4096.\n"
+        "EntityIpl = unlimited\n";
 
     void LoadConfig()
     {
@@ -540,6 +730,8 @@ namespace
                               : strchr(val, '%') ? ram / 100 * std::max(0, std::min(100, atoi(val)))
                               : (int64_t)std::max(0, atoi(val)) << 20;
             }
+            if (!strcasecmp(key, "EntityIpl"))
+                iplSetting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
             for (auto& def : stores)
                 if (!strcasecmp(key, def.key))
                     def.setting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
@@ -570,6 +762,8 @@ __attribute__((constructor)) static void OpenLAInit()
     Hook("_ZN10CStreaming5Init2Ev", Init2, &Init2_orig);
     LOG("hooks installed");
     SetupStores();
+    SetupIpl();
+    SetupCache();
     if (ReadRelocations())
         for (auto& def : arrays) Move(def);
     else

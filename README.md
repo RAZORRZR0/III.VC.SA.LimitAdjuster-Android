@@ -32,6 +32,7 @@ The pools of `[SALIMITS]`, with the same keys and values as the PC version (`unl
 | AtomicModels, DamageAtomicModels, LodAtomicModels | 14000, 70, 1 | 20000 |
 | TimeModels, LodTimeModels, WeaponModels, ClumpModels | 169, 1, 51, 92 | 20000 |
 | VehicleModels, PedModels | 212, 278 | 20000 |
+| EntityIpl (IPL files with instances; also the collision cache's per-file counts) | 40 (cache: 64) | 4096 |
 | MemoryAvailable (streaming memory, MB) | 50 (15 on low-spec devices) | auto: a sixteenth of the RAM, up to 512 |
 
 `MemoryAvailable` also takes a number of MB or a share of the RAM (`25%`); `0` keeps the game's own.
@@ -53,6 +54,17 @@ The render lists are fixed arrays the game fills without a bound check. The game
 their GOT slot, so at load the plugin copies each into a larger array and points the library's relocations at the
 copy. The relocations are read from `libGame.so`'s own dynamic section. Only the slots that are used take memory. Pools only grow, and a pool another mod already
 changed is left alone. Saves made with more Objects need them again to load.
+
+`EntityIpl`: each IPL file of `gta.dat` and of map mods gets an array of its entities. The game keeps these in a
+table of 40 with no bound check; past it, the game overwrites its list of image names and crashes loading the next
+model. The five functions that use the table load its address with an `adrp`/`add` pair, found by pattern and pointed
+at a larger table. The collision cache also counts each file's entities in a 64-entry array, which
+`CColAccel::startCache` allocates. Its allocation size is raised to match.
+
+Collision cache: `cinfo.bin` saves collision and IPL data so later starts load faster. It only fits the map files
+that wrote it: after a map mod is added, changed or removed, the game crashes reading it. The plugin keys the cache
+on the files of the `modloader` folder and of the game folder's `data/` (name, size, time), in `cinfo.key` next to
+the plugin. When the key changes, the game builds the cache again for that start.
 
 Not ported yet: the other limits (alpha lists, coronas, shadows, lights, effects, water, script space). Their keys are ignored.
 
