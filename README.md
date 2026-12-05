@@ -27,17 +27,22 @@ The pools of `[SALIMITS]`, with the same keys and values as the PC version (`unl
 | VehicleStructs (vehicle models loaded at once) | 50 | 2000 |
 | QuadTreeNodes | 400 | 100000 |
 | EnvMapMaterials, EnvMapAtomics, SpecMapMaterials | 4096, 1024, 4096 | 200000, 100000, 200000 |
+| VisibleEntityPtrs, VisibleLodPtrs, InvisibleEntityPtrs, VisibleSuperLodPtrs | 1000, 1000, 150, 50 | 20000 |
 | MemoryAvailable (streaming memory, MB) | 50 (15 on low-spec devices) | auto: a sixteenth of the RAM, up to 512 |
 
 `MemoryAvailable` also takes a number of MB or a share of the RAM (`25%`); `0` keeps the game's own.
 
 Each pool is created empty (`CPools::Initialise`, `CQuadTreeNode::InitPool`, `CVehicleModelInfo::SetupCommonData`,
 `CCustomCarEnvMapPipeline::CreatePipe`); right after that the plugin gives it new storage of the set size, so nothing
-moves. Streaming memory is set after `CStreaming::Init2`. Only the slots that are used take memory. Pools only grow, and a pool another mod already
+moves. Streaming memory is set after `CStreaming::Init2`.
+
+The render lists are fixed arrays the game fills without a bound check. The game's code reaches them only through
+their GOT slot, so at load the plugin copies each into a larger array and points the library's relocations at the
+copy. The relocations are read from `libGame.so`'s own dynamic section. Only the slots that are used take memory. Pools only grow, and a pool another mod already
 changed is left alone. Saves made with more Objects need them again to load.
 
 Not ported yet: Peds, PedIntelligence and Vehicles (the PC version's replay guard is x86 code), and the other limits
-(model stores, render lists, effects, water, script space). Their keys are ignored.
+(model stores, alpha lists, coronas, shadows, lights, effects, water, script space). Their keys are ignored.
 
 Every game address comes from an exported symbol of `libGame.so`. The pool element sizes are those of 2.11, so the
 plugin checks the library's build id and leaves any other build alone.

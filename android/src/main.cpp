@@ -15,6 +15,7 @@
 #include <cstring>
 #include <algorithm>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <string>
 #include <shadowhook.h>
 #include <xdl.h>
@@ -177,6 +178,88 @@ namespace
         }
     }
 
+    // ---- arrays moved through libGame's relocations ----
+    // Code reaches the game's exported arrays only through their GOT slot (R_AARCH64_GLOB_DAT), so pointing every
+    // relocated pointer to the old array at a larger copy moves the array. The render lists below have no bound check
+    // in the game: past the end they overwrite what follows.
+    struct ArrayDef
+    {
+        const char* key;
+        const char* symbol;
+        uint32_t elemSize;
+        uint32_t vanilla;
+        uint32_t ceiling;
+        int32_t setting = -1;
+    };
+
+    ArrayDef arrays[] =
+    {
+        { "VisibleEntityPtrs",   "_ZN9CRenderer21ms_aVisibleEntityPtrsE",   8, 1000, 20000 },
+        { "VisibleLodPtrs",      "_ZN9CRenderer18ms_aVisibleLodPtrsE",      8, 1000, 20000 },
+        { "InvisibleEntityPtrs", "_ZN9CRenderer23ms_aInVisibleEntityPtrsE", 8, 150,  20000 },
+        { "VisibleSuperLodPtrs", "_ZN9CRenderer23ms_aVisibleSuperLodPtrsE", 8, 50,   20000 },
+    };
+
+    uintptr_t g_base;
+    const ElfW(Rela)* g_rela;
+    size_t g_relaCount;
+
+    bool ReadRelocations()
+    {
+        dl_iterate_phdr([](dl_phdr_info* info, size_t, void*) -> int {
+            if (!info->dlpi_name || !strstr(info->dlpi_name, "libGame.so")) return 0;
+            g_base = info->dlpi_addr;
+            for (int i = 0; i < info->dlpi_phnum; i++)
+            {
+                if (info->dlpi_phdr[i].p_type != PT_DYNAMIC) continue;
+                size_t size = 0;
+                for (auto d = (const ElfW(Dyn)*)(g_base + info->dlpi_phdr[i].p_vaddr); d->d_tag != DT_NULL; d++)
+                {
+                    if (d->d_tag == DT_RELA) g_rela = (const ElfW(Rela)*)(g_base + d->d_un.d_ptr);
+                    if (d->d_tag == DT_RELASZ) size = d->d_un.d_val;
+                }
+                g_relaCount = size / sizeof(ElfW(Rela));
+            }
+            return 1;
+        }, nullptr);
+        return g_rela && g_relaCount;
+    }
+
+    bool WritePointer(void** slot, void* value)
+    {
+        long page = sysconf(_SC_PAGESIZE);
+        auto start = (void*)((uintptr_t)slot & ~(uintptr_t)(page - 1));
+        if (mprotect(start, page, PROT_READ | PROT_WRITE)) return false;
+        *slot = value;
+        mprotect(start, page, PROT_READ);     // the GOT is read-only after loading (RELRO)
+        return true;
+    }
+
+    void Move(ArrayDef& def)
+    {
+        if (def.setting == 0) return;
+        size_t symSize = 0;
+        auto old = (uint8_t*)xdl_sym(g_game, def.symbol, &symSize);
+        uint32_t want = def.setting < 0 ? def.ceiling : std::min<uint32_t>(def.setting, def.ceiling);
+        if (!old || symSize != (size_t)def.vanilla * def.elemSize)
+        {
+            LOG("%s: not the expected array, left as it is", def.key);
+            return;
+        }
+        if (want <= def.vanilla) return;
+        auto copy = (uint8_t*)calloc(want, def.elemSize);
+        if (!copy) return;
+        memcpy(copy, old, symSize);
+        int moved = 0;
+        for (size_t i = 0; i < g_relaCount; i++)
+        {
+            auto slot = (void**)(g_base + g_rela[i].r_offset);
+            if (*slot == old && WritePointer(slot, copy)) moved++;
+        }
+        if (!moved) { free(copy); LOG("%s: no reference found, left as it is", def.key); return; }
+        LOG("%s: %u -> %u (%d references)", def.key, def.vanilla, want, moved);
+    }
+
     template<class F> void Hook(const char* name, F* repl, F** orig)
     {
         if (!shadowhook_hook_sym_name(kGame, name, (void*)repl, (void**)orig))
@@ -221,7 +304,12 @@ namespace
         "SpecMapMaterials = unlimited\n"
         "; Streaming memory for models in MB: auto (a sixteenth of the RAM, up to 512), a number, a share of the RAM\n"
         "; (25%), or 0 for the game's own 50. When it is full, the game drops models and loads them again (pop-in).\n"
-        "MemoryAvailable = auto\n";
+        "MemoryAvailable = auto\n"
+        "; Entities the renderer lists every frame; a long draw distance runs these out first\n"
+        "VisibleEntityPtrs = unlimited\n"
+        "VisibleLodPtrs = unlimited\n"
+        "InvisibleEntityPtrs = unlimited\n"
+        "VisibleSuperLodPtrs = unlimited\n";
 
     void LoadConfig()
     {
@@ -246,6 +334,9 @@ namespace
                               : strchr(val, '%') ? ram / 100 * std::max(0, std::min(100, atoi(val)))
                               : (int64_t)std::max(0, atoi(val)) << 20;
             }
+            for (auto& def : arrays)
+                if (!strcasecmp(key, def.key))
+                    def.setting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
             for (auto& def : pools)
                 if (!strcasecmp(key, def.key))
                     def.setting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
@@ -266,4 +357,8 @@ __attribute__((constructor)) static void OpenLAInit()
     memoryAvailable = (int32_t*)xdl_sym(g_game, "_ZN10CStreaming18ms_memoryAvailableE", nullptr);
     Hook("_ZN10CStreaming5Init2Ev", Init2, &Init2_orig);
     LOG("hooks installed");
+    if (ReadRelocations())
+        for (auto& def : arrays) Move(def);
+    else
+        LOG("no relocation table; render lists left as they are");
 }
