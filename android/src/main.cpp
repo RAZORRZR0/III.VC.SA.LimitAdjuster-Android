@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
+#include <unistd.h>
 #include <string>
 #include <shadowhook.h>
 #include <xdl.h>
@@ -39,6 +41,7 @@ namespace
     {
         const char* key;
         const char* symbol;     // CPool<T>* variable
+        const char* creator;    // function that creates the pool
         uint32_t elemSize;
         uint32_t vanilla;       // the 2.11 count
         uint32_t ceiling;       // what unlimited gives
@@ -48,23 +51,36 @@ namespace
     // Building and dummy indices are 16-bit in the game's IPL records, hence 32767.
     // Peds, ped intelligence and vehicles are not here: the PC version keeps replays from reading their larger indices,
     // which is not ported.
+    const char* kPools = "_ZN6CPools10InitialiseEv";
+    const char* kQuadTree = "_ZN13CQuadTreeNode8InitPoolEv";
+    const char* kVehicles = "_ZN17CVehicleModelInfo15SetupCommonDataEv";
+    const char* kEnvMap = "_ZN24CCustomCarEnvMapPipeline10CreatePipeEv";
     PoolDef pools[] =
     {
-        { "PtrNodeSingle", "_ZN6CPools25ms_pPtrNodeSingleLinkPoolE", 16,  75000, 1000000 },
-        { "PtrNodeDouble", "_ZN6CPools25ms_pPtrNodeDoubleLinkPoolE", 24,  6000,  200000 },
-        { "EntryInfoNode", "_ZN6CPools21ms_pEntryInfoNodePoolE",     40,  500,   200000 },
-        { "Buildings",     "_ZN6CPools16ms_pBuildingPoolE",          96,  14000, 32767 },
-        { "Objects",       "_ZN6CPools14ms_pObjectPoolE",            544, 350,   20000 },
-        { "Dummys",        "_ZN6CPools13ms_pDummyPoolE",             96,  3500,  32767 },
-        { "ColModel",      "_ZN6CPools16ms_pColModelPoolE",          56,  10150, 100000 },
-        { "Task",          "_ZN6CPools12ms_pTaskPoolE",              168, 500,   50000 },
-        { "Event",         "_ZN6CPools13ms_pEventPoolE",             88,  200,   20000 },
-        { "PointRoute",    "_ZN6CPools18ms_pPointRoutePoolE",        100, 64,    4096 },
-        { "PatrolRoute",   "_ZN6CPools19ms_pPatrolRoutePoolE",       420, 32,    4096 },
-        { "NodeRoute",     "_ZN6CPools17ms_pNodeRoutePoolE",         36,  64,    4096 },
-        { "TaskAllocator", "_ZN6CPools21ms_pTaskAllocatorPoolE",     48,  16,    4096 },
-        { "PedAttractors", "_ZN6CPools20ms_pPedAttractorPoolE",      236, 64,    4096 },
+        { "PtrNodeSingle",    "_ZN6CPools25ms_pPtrNodeSingleLinkPoolE", kPools, 16,  75000, 1000000 },
+        { "PtrNodeDouble",    "_ZN6CPools25ms_pPtrNodeDoubleLinkPoolE", kPools, 24,  6000,  200000 },
+        { "EntryInfoNode",    "_ZN6CPools21ms_pEntryInfoNodePoolE",     kPools, 40,  500,   200000 },
+        { "Buildings",        "_ZN6CPools16ms_pBuildingPoolE",          kPools, 96,  14000, 32767 },
+        { "Objects",          "_ZN6CPools14ms_pObjectPoolE",            kPools, 544, 350,   20000 },
+        { "Dummys",           "_ZN6CPools13ms_pDummyPoolE",             kPools, 96,  3500,  32767 },
+        { "ColModel",         "_ZN6CPools16ms_pColModelPoolE",          kPools, 56,  10150, 100000 },
+        { "Task",             "_ZN6CPools12ms_pTaskPoolE",              kPools, 168, 500,   50000 },
+        { "Event",            "_ZN6CPools13ms_pEventPoolE",             kPools, 88,  200,   20000 },
+        { "PointRoute",       "_ZN6CPools18ms_pPointRoutePoolE",        kPools, 100, 64,    4096 },
+        { "PatrolRoute",      "_ZN6CPools19ms_pPatrolRoutePoolE",       kPools, 420, 32,    4096 },
+        { "NodeRoute",        "_ZN6CPools17ms_pNodeRoutePoolE",         kPools, 36,  64,    4096 },
+        { "TaskAllocator",    "_ZN6CPools21ms_pTaskAllocatorPoolE",     kPools, 48,  16,    4096 },
+        { "PedAttractors",    "_ZN6CPools20ms_pPedAttractorPoolE",      kPools, 236, 64,    4096 },
+        { "QuadTreeNodes",    "_ZN13CQuadTreeNode20ms_pQuadTreeNodePoolE", kQuadTree, 64, 400, 100000 },
+        { "VehicleStructs",   "_ZN17CVehicleModelInfo17CVehicleStructure11m_pInfoPoolE", kVehicles, 864, 50, 2000 },
+        { "EnvMapMaterials",  "_ZN24CCustomCarEnvMapPipeline24m_gEnvMapPipeMatDataPoolE",  kEnvMap, 16, 4096, 200000 },
+        { "EnvMapAtomics",    "_ZN24CCustomCarEnvMapPipeline24m_gEnvMapPipeAtmDataPoolE",  kEnvMap, 12, 1024, 100000 },
+        { "SpecMapMaterials", "_ZN24CCustomCarEnvMapPipeline25m_gSpecMapPipeMatDataPoolE", kEnvMap, 16, 4096, 200000 },
     };
+
+    // Streaming memory for models: CStreaming::Init2 sets 50 MB (15 MB on a low-spec device), PC 1.0's amount.
+    // -1 auto, 0 the game's own, else bytes.
+    int64_t memorySetting = -1;
 
     void* g_game;
 
@@ -99,7 +115,9 @@ namespace
         if (!var || !*var) { LOG("%s: pool not found, left as it is", def.key); return; }
         CPool* pool = *var;
         uint32_t want = def.setting < 0 ? def.ceiling : std::min<uint32_t>(def.setting, def.ceiling);
-        if (pool->size != (int32_t)def.vanilla || pool->firstFree != -1 || !pool->ownsAllocations)
+        bool empty = pool->size == (int32_t)def.vanilla && pool->ownsAllocations;
+        for (int32_t i = 0; empty && i < pool->size; i++) empty = pool->flags[i] & 0x80;
+        if (!empty)
         {
             LOG("%s: %d slots instead of %u (changed by another mod?), left as it is", def.key, pool->size, def.vanilla);
             return;
@@ -127,11 +145,42 @@ namespace
         LOG("%s: %u -> %u", def.key, def.vanilla, want);
     }
 
-    void (*Initialise_orig)();
-    void Initialise()
+    void ResizeFrom(const char* creator)
     {
-        Initialise_orig();
-        for (auto& def : pools) Resize(def);
+        for (auto& def : pools)
+            if (def.creator == creator) Resize(def);
+    }
+
+    void (*Pools_orig)();
+    void Pools() { Pools_orig(); ResizeFrom(kPools); }
+    void (*QuadTree_orig)();
+    void QuadTree() { QuadTree_orig(); ResizeFrom(kQuadTree); }
+    void (*Vehicles_orig)();
+    void Vehicles() { Vehicles_orig(); ResizeFrom(kVehicles); }
+    uint64_t (*EnvMap_orig)();
+    uint64_t EnvMap() { uint64_t r = EnvMap_orig(); ResizeFrom(kEnvMap); return r; }
+
+    int32_t* memoryAvailable;
+    void (*Init2_orig)();
+    void Init2()
+    {
+        Init2_orig();
+        if (!memorySetting || !memoryAvailable) return;
+        int64_t ram = (int64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
+        // auto: a sixteenth of the RAM, at most 512 MB (256 MB on a 4 GB phone)
+        int64_t want = memorySetting > 0 ? memorySetting : std::min<int64_t>(ram / 16, 512 << 20);
+        want = std::min<int64_t>(want, INT32_MAX);
+        if (want > *memoryAvailable)
+        {
+            LOG("MemoryAvailable: %d -> %lld MB", *memoryAvailable >> 20, (long long)(want >> 20));
+            *memoryAvailable = (int32_t)want;
+        }
+    }
+
+    template<class F> void Hook(const char* name, F* repl, F** orig)
+    {
+        if (!shadowhook_hook_sym_name(kGame, name, (void*)repl, (void**)orig))
+            LOG("%s hook failed: %s", name, shadowhook_to_errmsg(shadowhook_get_errno()));
     }
 
     // ---- ini (<plugin folder>/III.VC.SA.LimitAdjuster.ini, written with the defaults when missing) ----
@@ -162,7 +211,17 @@ namespace
         "PatrolRoute = unlimited\n"
         "NodeRoute = unlimited\n"
         "TaskAllocator = unlimited\n"
-        "PedAttractors = unlimited\n";
+        "PedAttractors = unlimited\n"
+        "; Vehicle models loaded at once (their parts and lights); the game crashes past it with many car mods\n"
+        "VehicleStructs = unlimited\n"
+        "; Collision quad tree, car reflection data per material and model\n"
+        "QuadTreeNodes = unlimited\n"
+        "EnvMapMaterials = unlimited\n"
+        "EnvMapAtomics = unlimited\n"
+        "SpecMapMaterials = unlimited\n"
+        "; Streaming memory for models in MB: auto (a sixteenth of the RAM, up to 512), a number, a share of the RAM\n"
+        "; (25%), or 0 for the game's own 50. When it is full, the game drops models and loads them again (pop-in).\n"
+        "MemoryAvailable = auto\n";
 
     void LoadConfig()
     {
@@ -180,6 +239,13 @@ namespace
         {
             char key[64], val[64];
             if (sscanf(line, " %63[^=; \t] = %63[^; \t\r\n]", key, val) != 2) continue;
+            if (!strcasecmp(key, "MemoryAvailable"))
+            {
+                int64_t ram = (int64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
+                memorySetting = !strcasecmp(val, "auto") ? -1
+                              : strchr(val, '%') ? ram / 100 * std::max(0, std::min(100, atoi(val)))
+                              : (int64_t)std::max(0, atoi(val)) << 20;
+            }
             for (auto& def : pools)
                 if (!strcasecmp(key, def.key))
                     def.setting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
@@ -193,8 +259,11 @@ __attribute__((constructor)) static void OpenLAInit()
     if (!(g_game = xdl_open(kGame, XDL_DEFAULT))) { LOG("%s not loaded", kGame); return; }
     if (!BuildIdMatches()) { LOG("not GTA San Andreas 2.11 arm64; nothing changed"); return; }
     LoadConfig();
-    if (shadowhook_hook_sym_name(kGame, "_ZN6CPools10InitialiseEv", (void*)Initialise, (void**)&Initialise_orig))
-        LOG("pools hooked");
-    else
-        LOG("CPools::Initialise hook failed: %s", shadowhook_to_errmsg(shadowhook_get_errno()));
+    Hook(kPools, Pools, &Pools_orig);
+    Hook(kQuadTree, QuadTree, &QuadTree_orig);
+    Hook(kVehicles, Vehicles, &Vehicles_orig);
+    Hook(kEnvMap, EnvMap, &EnvMap_orig);
+    memoryAvailable = (int32_t*)xdl_sym(g_game, "_ZN10CStreaming18ms_memoryAvailableE", nullptr);
+    Hook("_ZN10CStreaming5Init2Ev", Init2, &Init2_orig);
+    LOG("hooks installed");
 }

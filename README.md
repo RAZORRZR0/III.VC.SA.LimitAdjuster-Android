@@ -24,13 +24,20 @@ The pools of `[SALIMITS]`, with the same keys and values as the PC version (`unl
 | ColModel | 10150 | 100000 |
 | Task, Event | 500, 200 | 50000, 20000 |
 | PointRoute, PatrolRoute, NodeRoute, TaskAllocator, PedAttractors | 64, 32, 64, 16, 64 | 4096 |
+| VehicleStructs (vehicle models loaded at once) | 50 | 2000 |
+| QuadTreeNodes | 400 | 100000 |
+| EnvMapMaterials, EnvMapAtomics, SpecMapMaterials | 4096, 1024, 4096 | 200000, 100000, 200000 |
+| MemoryAvailable (streaming memory, MB) | 50 (15 on low-spec devices) | auto: a sixteenth of the RAM, up to 512 |
 
-The pools are created empty by `CPools::Initialise`; right after it the plugin gives each one new storage of the
-set size, so nothing moves. Only the slots that are used take memory. Pools only grow, and a pool another mod already
+`MemoryAvailable` also takes a number of MB or a share of the RAM (`25%`); `0` keeps the game's own.
+
+Each pool is created empty (`CPools::Initialise`, `CQuadTreeNode::InitPool`, `CVehicleModelInfo::SetupCommonData`,
+`CCustomCarEnvMapPipeline::CreatePipe`); right after that the plugin gives it new storage of the set size, so nothing
+moves. Streaming memory is set after `CStreaming::Init2`. Only the slots that are used take memory. Pools only grow, and a pool another mod already
 changed is left alone. Saves made with more Objects need them again to load.
 
 Not ported yet: Peds, PedIntelligence and Vehicles (the PC version's replay guard is x86 code), and the other limits
-(model stores, render lists, streaming memory, effects, water, script space). Their keys are ignored.
+(model stores, render lists, effects, water, script space). Their keys are ignored.
 
 Every game address comes from an exported symbol of `libGame.so`. The pool element sizes are those of 2.11, so the
 plugin checks the library's build id and leaves any other build alone.
