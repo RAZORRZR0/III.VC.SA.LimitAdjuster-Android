@@ -72,6 +72,19 @@ Texture streaming: the mobile game loads textures as small mips first and swaps 
 keeping a fixed number of full texels. HD texture mods run out of both, so walls, fences and the HUD stay blurry
 or keep reloading (pop-in). `TextureStreamRate` scales the rate and `TextureStreamTexels` raises the cap.
 
+Map streaming (Android only, idea from [Proper Streaming](https://www.mixmods.com.br) by Junior_Djjr and Jéssica
+Natália, written anew from its documented behaviour):
+
+| Key | Default | Effect |
+|---|---|---|
+| `PreloadLods` | 1 | Loads all LODs when a game starts or loads, so the far map has no holes (stops at 3/4 of `MemoryAvailable`) |
+| `PreloadLodMaxKB` | 100 | LODs this size or bigger are left to the game |
+| `PreloadAnims` | 0 | Also loads all IFP animation files |
+| `UnloadUnusedAfter` | 60 | Scenery no entity has used for this many seconds is unloaded (min 30, 0 = off) |
+| `FreeMemoryAbove` | 95 | Above this % of `MemoryAvailable`, one least used model is unloaded every `FreeMemoryInterval` ms |
+| `FreeMemoryInterval` | 120 | See above; twice as often above 98% |
+| `MaxRAM` | 0 | Same unloading when the game uses more than this many MB of RAM (0 = off) |
+
 Not ported yet: the other limits (alpha lists, coronas, shadows, lights, effects, water, script space). Their keys are ignored.
 
 Every game address comes from an exported symbol of `libGame.so`. The pool element sizes are those of 2.11, so the

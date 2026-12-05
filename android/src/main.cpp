@@ -680,6 +680,176 @@ namespace
             LOG("%s hook failed: %s", name, shadowhook_to_errmsg(shadowhook_get_errno()));
     }
 
+    // ---- map streaming (PreloadLods, PreloadAnims, UnloadUnusedAfter, FreeMemoryAbove, FreeMemoryInterval, MaxRAM) ----
+    // Idea from Proper Streaming (MixMods; Junior_Djjr, Jessica Natalia), written anew from its documented behaviour.
+    // LODs are preloaded once per started or loaded game so the far map has no holes; scenery that no entity has used
+    // for a while is unloaded (the game only does that when the memory is full); and the least used models are dropped
+    // a little at a time before the memory fills up, instead of all at once when it does.
+    namespace Streaming
+    {
+        const int kModels = 20000, kAnimFirst = 25575, kAnims = 180;
+        const size_t kInfoSize = 20;                // CStreamingInfo: next (int16 index) +0, flags +6, size +0xc, state +0x10
+        const size_t kInfoNext = 0, kInfoFlags = 6, kInfoSectors = 0xc, kInfoState = 0x10;
+        const int kGameRequired = 2, kMissionRequired = 4, kKeepInMemory = 8, kPriority = 0x10, kLoadingScene = 0x20;
+        const size_t kMiRefs = 0x22;                // CBaseModelInfo: uint16 count of entities using the model
+        const size_t kEntityModel = 0x32;           // CEntity: int16 model index
+        const int kLodLists = 900;                  // CWorld::ms_aLodPtrLists: 30 x 30 CPtrList, nodes { item, next }
+
+        int preloadLods = 1, preloadLodMaxKB = 100, preloadAnims = 0, unusedSec = 60;
+        int freePercent = 95, freeIntervalMs = 120, maxRamMB = 0;
+
+        template<class T> T sym(const char* name) { return (T)xdl_sym(g_game, name, nullptr); }
+        uint8_t* infos; uint8_t** infoBase; uint8_t** startLoaded; uint8_t** endLoaded;
+        void** modelInfos; void*** lodLists; int32_t* memoryUsed; uint32_t* timeMs;
+        void* vtAtomic; void* vtTime; void* vtDamage;
+        void (*RequestModel)(int, int);
+        void (*RemoveModel)(int);
+        void (*LoadAllRequested)(bool);
+        bool (*RemoveLeastUsed)(unsigned);
+
+        uint8_t* Info(int id) { return infos + (size_t)id * kInfoSize; }
+        int64_t MB(int64_t bytes) { return bytes >> 20; }
+
+        // the preload stops at three quarters of the limit, leaving the rest to stream the map around the player
+        bool RoomLeft() { return *memoryUsed < *memoryAvailable - *memoryAvailable / 4; }
+
+        void Preload(const int* ids, int count, const char* what, uint32_t maxSectors)
+        {
+            int done = 0, skipped = 0, batch = 0;
+            for (int i = 0; i < count; i++)
+            {
+                int id = ids[i];
+                uint32_t sectors; memcpy(&sectors, Info(id) + kInfoSectors, 4);
+                if (!sectors || Info(id)[kInfoState] == 1) continue;
+                if (sectors >= maxSectors) { skipped++; continue; }
+                if (!RoomLeft()) { LOG("%s preload stopped at three quarters of MemoryAvailable", what); break; }
+                RequestModel(id, kGameRequired);    // game-required: never dropped
+                done++;
+                if (++batch == 64) { LoadAllRequested(false); batch = 0; }
+            }
+            if (batch) LoadAllRequested(false);
+            LOG("%s preloaded: %d (%d too big), streaming memory %lld of %lld MB", what, done, skipped,
+                (long long)MB(*memoryUsed), (long long)MB(*memoryAvailable));
+        }
+
+        bool preloaded;
+        void PreloadAll()
+        {
+            static int ids[kModels];
+            static uint8_t seen[kModels];
+            int n = 0;
+            memset(seen, 0, sizeof seen);
+            for (int l = 0; l < kLodLists; l++)
+                for (auto node = (void**)lodLists[l]; node; node = (void**)node[1])
+                {
+                    int16_t id; memcpy(&id, (uint8_t*)node[0] + kEntityModel, 2);
+                    if (id >= 0 && id < kModels && !seen[id]) { seen[id] = 1; ids[n++] = id; }
+                }
+            if (preloadLods) Preload(ids, n, "LODs", (uint32_t)std::max(1, preloadLodMaxKB / 2));   // IMG sectors are 2 KB
+            if (preloadAnims)
+            {
+                for (int i = 0; i < kAnims; i++) ids[i] = kAnimFirst + i;
+                Preload(ids, kAnims, "Animations", UINT32_MAX);
+            }
+        }
+
+        // shortcut: the timer counts from when the last entity let go, not by distance to the drawing range as the PC
+        // mod does; add a distance test if models near the edge reload too often.
+        uint32_t unusedSince[kModels];
+        bool IsScenery(int id)
+        {
+            void* mi = modelInfos[id];
+            if (!mi) return false;
+            void* vt = *(void**)mi;
+            return vt == vtAtomic || vt == vtTime || vt == vtDamage;
+        }
+
+        void UnloadUnused(uint32_t now)
+        {
+            const uint8_t keep = kGameRequired | kMissionRequired | kKeepInMemory | kPriority | kLoadingScene;
+            uint8_t* end = *endLoaded;
+            for (uint8_t* p = *startLoaded; p && p != end;)
+            {
+                int16_t next; memcpy(&next, p + kInfoNext, 2);
+                uint8_t* following = next < 0 ? nullptr : *infoBase + (size_t)next * kInfoSize;
+                int id = (int)((p - infos) / (ptrdiff_t)kInfoSize);
+                if (id >= 0 && id < kModels && p != *startLoaded && IsScenery(id) && !(p[kInfoFlags] & keep))
+                {
+                    uint16_t refs; memcpy(&refs, (uint8_t*)modelInfos[id] + kMiRefs, 2);
+                    if (refs) unusedSince[id] = 0;
+                    else if (!unusedSince[id]) unusedSince[id] = now ? now : 1;
+                    else if (now - unusedSince[id] >= (uint32_t)unusedSec * 1000) { RemoveModel(id); unusedSince[id] = 0; }
+                }
+                p = following;
+            }
+        }
+
+        int64_t RssMB()
+        {
+            long pages = 0, rss = 0;
+            if (FILE* f = fopen("/proc/self/statm", "r")) { if (fscanf(f, "%ld %ld", &pages, &rss) != 2) rss = 0; fclose(f); }
+            return MB((int64_t)rss * sysconf(_SC_PAGESIZE));
+        }
+
+        void (*Process_orig)();
+        uint32_t lastUnused, lastFree, lastRss;
+        int64_t rssMB;
+        void Process()
+        {
+            Process_orig();
+            uint32_t now = *timeMs;
+            if (!preloaded && now > 0) { preloaded = true; PreloadAll(); lastUnused = lastFree = lastRss = now; }
+            if (now < lastUnused) lastUnused = lastFree = lastRss = now;     // a new game reset the clock
+            if (unusedSec && now - lastUnused >= 1000) { lastUnused = now; UnloadUnused(now); }
+            if (maxRamMB && now - lastRss >= 1000) { lastRss = now; rssMB = RssMB(); }
+            int64_t used = *memoryUsed, avail = *memoryAvailable;
+            bool ram = maxRamMB && rssMB > maxRamMB;
+            if ((freePercent && used * 100 > avail * freePercent) || ram)
+            {
+                uint32_t interval = (uint32_t)freeIntervalMs;
+                if (used * 100 > avail * 98 || ram) interval /= 2;           // close to the limit: twice as fast
+                if (now - lastFree >= interval) { lastFree = now; RemoveLeastUsed(kLoadingScene); }
+            }
+        }
+
+        // a started or loaded game preloads again
+        void (*Init3_orig)(const char*);
+        void Init3(const char* dat) { Init3_orig(dat); preloaded = false; }
+        void (*Restart_orig)();
+        void Restart() { Restart_orig(); preloaded = false; }
+
+        void Setup()
+        {
+            if (!preloadLods && !preloadAnims && !unusedSec && !freePercent && !maxRamMB) return;
+            if (unusedSec && unusedSec < 30) unusedSec = 30;
+            infos = sym<uint8_t*>("_ZN10CStreaming16ms_aInfoForModelE");
+            infoBase = sym<uint8_t**>("_ZN14CStreamingInfo13ms_pArrayBaseE");
+            startLoaded = sym<uint8_t**>("_ZN10CStreaming19ms_pStartLoadedListE");
+            endLoaded = sym<uint8_t**>("_ZN10CStreaming17ms_pEndLoadedListE");
+            modelInfos = sym<void**>("_ZN10CModelInfo16ms_modelInfoPtrsE");
+            lodLists = sym<void***>("_ZN6CWorld15ms_aLodPtrListsE");
+            memoryUsed = sym<int32_t*>("_ZN10CStreaming13ms_memoryUsedE");
+            timeMs = sym<uint32_t*>("_ZN6CTimer22m_snTimeInMillisecondsE");
+            auto vt = [](const char* name) -> void* { auto p = sym<uint8_t*>(name); return p ? p + 16 : nullptr; };
+            vtAtomic = vt("_ZTV16CAtomicModelInfo"); vtTime = vt("_ZTV14CTimeModelInfo"); vtDamage = vt("_ZTV22CDamageAtomicModelInfo");
+            RequestModel = sym<void(*)(int, int)>("_ZN10CStreaming12RequestModelEii");
+            RemoveModel = sym<void(*)(int)>("_ZN10CStreaming11RemoveModelEi");
+            LoadAllRequested = sym<void(*)(bool)>("_ZN10CStreaming22LoadAllRequestedModelsEb");
+            RemoveLeastUsed = sym<bool(*)(unsigned)>("_ZN10CStreaming20RemoveLeastUsedModelEj");
+            if (!(infos && infoBase && startLoaded && endLoaded && modelInfos && lodLists && memoryUsed && memoryAvailable
+                  && timeMs && vtAtomic && vtTime && vtDamage && RequestModel && RemoveModel && LoadAllRequested && RemoveLeastUsed))
+            {
+                LOG("Map streaming: a game symbol is missing, left as it is");
+                return;
+            }
+            Hook("_ZN5CGame7ProcessEv", Process, &Process_orig);
+            Hook("_ZN5CGame5Init3EPKc", Init3, &Init3_orig);
+            Hook("_ZN5CGame24InitialiseWhenRestartingEv", Restart, &Restart_orig);
+            LOG("Map streaming: LODs %d (under %d KB), anims %d, unload unused after %d s, free memory above %d%%",
+                preloadLods, preloadLodMaxKB, preloadAnims, unusedSec, freePercent);
+        }
+    }
+
     // ---- ini (<plugin folder>/III.VC.SA.LimitAdjuster.ini, written with the defaults when missing) ----
     const char* kIniName = "III.VC.SA.LimitAdjuster.ini";
     const char* kDefaultIni =
@@ -746,7 +916,19 @@ namespace
         "; second) and how many millions of texels stay loaded (auto: RAM / 64 bytes, up to 512; 0 = the game's 45).\n"
         "; HD texture mods need both raised, or walls and the HUD stay blurry and keep reloading.\n"
         "TextureStreamRate = 8\n"
-        "TextureStreamTexels = auto\n";
+        "TextureStreamTexels = auto\n"
+        "; Map streaming. LODs (low detail models seen from far away) are loaded when a game starts or loads, so the far\n"
+        "; map has no holes; LODs this size (KB) or bigger are left to the game. 0 = off.\n"
+        "PreloadLods = 1\n"
+        "PreloadLodMaxKB = 100\n"
+        "PreloadAnims = 0\n"
+        "; Scenery no entity has used for this many seconds is unloaded (min 30, 0 = off; the game waits until memory is full).\n"
+        "UnloadUnusedAfter = 60\n"
+        "; Above this share of MemoryAvailable (or of MaxRAM, in MB, 0 = off), one least used model is unloaded every\n"
+        "; FreeMemoryInterval ms (twice as often above 98%), so the limit is not hit all at once. 0 = off.\n"
+        "FreeMemoryAbove = 95\n"
+        "FreeMemoryInterval = 120\n"
+        "MaxRAM = 0\n";
 
     void LoadConfig()
     {
@@ -771,6 +953,13 @@ namespace
                               : strchr(val, '%') ? ram / 100 * std::max(0, std::min(100, atoi(val)))
                               : (int64_t)std::max(0, atoi(val)) << 20;
             }
+            struct { const char* name; int* value; } ints[] = {
+                { "PreloadLods", &Streaming::preloadLods }, { "PreloadLodMaxKB", &Streaming::preloadLodMaxKB },
+                { "PreloadAnims", &Streaming::preloadAnims }, { "UnloadUnusedAfter", &Streaming::unusedSec },
+                { "FreeMemoryAbove", &Streaming::freePercent }, { "FreeMemoryInterval", &Streaming::freeIntervalMs },
+                { "MaxRAM", &Streaming::maxRamMB } };
+            for (auto& k : ints)
+                if (!strcasecmp(key, k.name)) *k.value = std::max(0, atoi(val));
             if (!strcasecmp(key, "TextureStreamRate")) texRate = atof(val);
             if (!strcasecmp(key, "TextureStreamTexels")) texSetting = !strcasecmp(val, "auto") ? -1 : std::max(0, atoi(val));
             if (!strcasecmp(key, "EntityIpl"))
@@ -808,6 +997,7 @@ __attribute__((constructor)) static void OpenLAInit()
     SetupIpl();
     SetupCache();
     SetupTextures();
+    Streaming::Setup();
     if (ReadRelocations())
         for (auto& def : arrays) Move(def);
     else
