@@ -18,6 +18,7 @@ The pools of `[SALIMITS]`, with the same keys and values as the PC version (`unl
 | Key | 2.11 | unlimited |
 |---|---|---|
 | PtrNodeSingle, PtrNodeDouble | 75000, 6000 | 1000000, 200000 |
+| Peds, PedIntelligence (one count), Vehicles | 140, 140, 110 | 1000 |
 | EntryInfoNode | 500 | 200000 |
 | Buildings, Dummys | 14000, 3500 | 32767 |
 | Objects | 350 | 20000 |
@@ -28,6 +29,9 @@ The pools of `[SALIMITS]`, with the same keys and values as the PC version (`unl
 | QuadTreeNodes | 400 | 100000 |
 | EnvMapMaterials, EnvMapAtomics, SpecMapMaterials | 4096, 1024, 4096 | 200000, 100000, 200000 |
 | VisibleEntityPtrs, VisibleLodPtrs, InvisibleEntityPtrs, VisibleSuperLodPtrs | 1000, 1000, 150, 50 | 20000 |
+| AtomicModels, DamageAtomicModels, LodAtomicModels | 14000, 70, 1 | 20000 |
+| TimeModels, LodTimeModels, WeaponModels, ClumpModels | 169, 1, 51, 92 | 20000 |
+| VehicleModels, PedModels | 212, 278 | 20000 |
 | MemoryAvailable (streaming memory, MB) | 50 (15 on low-spec devices) | auto: a sixteenth of the RAM, up to 512 |
 
 `MemoryAvailable` also takes a number of MB or a share of the RAM (`25%`); `0` keeps the game's own.
@@ -36,13 +40,21 @@ Each pool is created empty (`CPools::Initialise`, `CQuadTreeNode::InitPool`, `CV
 `CCustomCarEnvMapPipeline::CreatePipe`); right after that the plugin gives it new storage of the set size, so nothing
 moves. Streaming memory is set after `CStreaming::Init2`.
 
+The stock game fills the model stores almost completely (13984 of 14000 objects, all 212 vehicles), so any mod
+that adds definitions ran past them. A store stays where it is; once it is full, `CModelInfo::Add*Model` hands out
+entries from extra room, each a copy of an untouched entry of the store, and `CModelInfo::ShutDown` also shuts those
+down. The store address and entry size are read from each Add function. Model ids stay limited to the game's 20000,
+and a new vehicle or ped id needs more than a definition (handling, colours, audio), which this doesn't add.
+
+2.11 has no replays, so Peds and Vehicles need no replay guard as on PC. `CPools::GetPedRef`, `GetVehicleRef` and
+`GetObjectRef` give handle -1 to a pointer outside the pool (a script asking for a missing ped), as on PC.
+
 The render lists are fixed arrays the game fills without a bound check. The game's code reaches them only through
 their GOT slot, so at load the plugin copies each into a larger array and points the library's relocations at the
 copy. The relocations are read from `libGame.so`'s own dynamic section. Only the slots that are used take memory. Pools only grow, and a pool another mod already
 changed is left alone. Saves made with more Objects need them again to load.
 
-Not ported yet: Peds, PedIntelligence and Vehicles (the PC version's replay guard is x86 code), and the other limits
-(model stores, alpha lists, coronas, shadows, lights, effects, water, script space). Their keys are ignored.
+Not ported yet: the other limits (alpha lists, coronas, shadows, lights, effects, water, script space). Their keys are ignored.
 
 Every game address comes from an exported symbol of `libGame.so`. The pool element sizes are those of 2.11, so the
 plugin checks the library's build id and leaves any other build alone.

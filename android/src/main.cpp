@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <array>
+#include <utility>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <string>
@@ -49,9 +51,8 @@ namespace
         int32_t setting = -1;   // from the ini: -1 unlimited, 0 the game's own, else a count
     };
 
-    // Building and dummy indices are 16-bit in the game's IPL records, hence 32767.
-    // Peds, ped intelligence and vehicles are not here: the PC version keeps replays from reading their larger indices,
-    // which is not ported.
+    // Building and dummy indices are 16-bit in the game's IPL records, hence 32767. 2.11 has no replays, so peds and
+    // vehicles need no replay guard as on PC. Peds and PedIntelligence always have the same size.
     const char* kPools = "_ZN6CPools10InitialiseEv";
     const char* kQuadTree = "_ZN13CQuadTreeNode8InitPoolEv";
     const char* kVehicles = "_ZN17CVehicleModelInfo15SetupCommonDataEv";
@@ -59,6 +60,9 @@ namespace
     PoolDef pools[] =
     {
         { "PtrNodeSingle",    "_ZN6CPools25ms_pPtrNodeSingleLinkPoolE", kPools, 16,  75000, 1000000 },
+        { "Peds",             "_ZN6CPools11ms_pPedPoolE",               kPools, 2504, 140,  1000 },
+        { "PedIntelligence",  "_ZN6CPools23ms_pPedIntelligencePoolE",   kPools, 1088, 140,  1000 },
+        { "Vehicles",         "_ZN6CPools15ms_pVehiclePoolE",           kPools, 3176, 110,  1000 },
         { "PtrNodeDouble",    "_ZN6CPools25ms_pPtrNodeDoubleLinkPoolE", kPools, 24,  6000,  200000 },
         { "EntryInfoNode",    "_ZN6CPools21ms_pEntryInfoNodePoolE",     kPools, 40,  500,   200000 },
         { "Buildings",        "_ZN6CPools16ms_pBuildingPoolE",          kPools, 96,  14000, 32767 },
@@ -152,8 +156,48 @@ namespace
             if (def.creator == creator) Resize(def);
     }
 
+    PoolDef* FindPool(const char* key)
+    {
+        for (auto& def : pools)
+            if (!strcmp(def.key, key)) return &def;
+        return nullptr;
+    }
+
+    uint32_t Wanted(const PoolDef& def)
+    {
+        return def.setting == 0 ? 0 : def.setting < 0 ? def.ceiling : std::min<uint32_t>(def.setting, def.ceiling);
+    }
+
     void (*Pools_orig)();
-    void Pools() { Pools_orig(); ResizeFrom(kPools); }
+    void Pools()
+    {
+        Pools_orig();
+        // one count for both: the smaller, and 0 on either keeps both
+        auto peds = FindPool("Peds"), intelligence = FindPool("PedIntelligence");
+        int32_t both = (int32_t)std::min(Wanted(*peds), Wanted(*intelligence));
+        peds->setting = intelligence->setting = both;
+        ResizeFrom(kPools);
+    }
+
+    // A script asking for the handle of a missing entity (a null ped) makes CPools::Get*Ref index the flags with a
+    // pointer far outside the pool. The game's own pools sit in its heap, where that read lands somewhere; a larger
+    // pool can sit where it faults. Such pointers get handle -1, as upstream does on PC.
+    bool InPool(const char* key, const void* object)
+    {
+        auto def = FindPool(key);
+        auto var = def ? (CPool**)xdl_sym(g_game, def->symbol, nullptr) : nullptr;
+        if (!var || !*var) return true;
+        auto pool = *var;
+        auto p = (const uint8_t*)object;
+        return p >= pool->objects && p < pool->objects + (size_t)pool->size * def->elemSize;
+    }
+
+    int (*PedRef_orig)(void*);
+    int PedRef(void* ped) { return InPool("Peds", ped) ? PedRef_orig(ped) : -1; }
+    int (*VehicleRef_orig)(void*);
+    int VehicleRef(void* vehicle) { return InPool("Vehicles", vehicle) ? VehicleRef_orig(vehicle) : -1; }
+    int (*ObjectRef_orig)(void*);
+    int ObjectRef(void* object) { return InPool("Objects", object) ? ObjectRef_orig(object) : -1; }
     void (*QuadTree_orig)();
     void QuadTree() { QuadTree_orig(); ResizeFrom(kQuadTree); }
     void (*Vehicles_orig)();
@@ -260,6 +304,152 @@ namespace
         LOG("%s: %u -> %u (%d references)", def.key, def.vanilla, want, moved);
     }
 
+    template<class F> void Hook(const char* name, F* repl, F** orig);
+
+    // ---- model info stores (IDE definitions) ----
+    // A store is { int count; T entries[N]; }, static in the game and filled by CModelInfo::Add*Model without a bound
+    // check. Each Add is: entry = &entries[count++]; entry->Init() (virtual slot 7); ms_modelInfoPtrs[id] = entry.
+    // Only CModelInfo::Initialise, ShutDown and the Add functions use a store, so the store stays where it is and,
+    // once full, Add hands out entries from extra storage, each a copy of an untouched entry of the store (the game
+    // constructs the static entries once, at load). ShutDown also shuts the extra entries down (virtual slot 8).
+    // The store's address and entry size are read from its Add function.
+    struct StoreDef
+    {
+        const char* key;
+        const char* add;        // CModelInfo::Add*Model(int)
+        uint32_t elemSize;
+        uint32_t vanilla;
+        uint32_t ceiling;
+        int32_t setting = -1;
+        uint8_t* store = nullptr;   // { int count; pad; entries }
+        uint8_t* extra = nullptr;
+        uint32_t extraSize = 0, extraCount = 0;
+        uint8_t* pristine = nullptr;
+        void* (*orig)(int) = nullptr;
+    };
+
+    StoreDef stores[] =
+    {
+        { "AtomicModels",       "_ZN10CModelInfo14AddAtomicModelEi",       72,   14000, 20000 },
+        { "DamageAtomicModels", "_ZN10CModelInfo20AddDamageAtomicModelEi", 80,   70,    20000 },
+        { "LodAtomicModels",    "_ZN10CModelInfo17AddLodAtomicModelEi",    80,   1,     20000 },
+        { "TimeModels",         "_ZN10CModelInfo12AddTimeModelEi",         80,   169,   20000 },
+        { "LodTimeModels",      "_ZN10CModelInfo15AddLodTimeModelEi",      80,   1,     20000 },
+        { "WeaponModels",       "_ZN10CModelInfo14AddWeaponModelEi",       88,   51,    20000 },
+        { "ClumpModels",        "_ZN10CModelInfo13AddClumpModelEi",        80,   92,    20000 },
+        { "VehicleModels",      "_ZN10CModelInfo15AddVehicleModelEi",      1712, 212,   20000 },
+        { "PedModels",          "_ZN10CModelInfo11AddPedModelEi",          120,  278,   20000 },
+    };
+    constexpr int kModelIds = 20000;     // CModelInfo::ms_modelInfoPtrs
+    void** modelInfoPtrs;
+
+    // adrp xN, page / add xN, xN, #lo / mov w10, #size among the first instructions of an Add function
+    bool DecodeStore(StoreDef& def)
+    {
+        size_t size = 0;
+        auto code = (const uint32_t*)xdl_sym(g_game, def.add, &size);
+        if (!code) return false;
+        uintptr_t page = 0, address = 0;
+        uint32_t elem = 0;
+        for (int i = 0; i < 10 && i * 4 < (int)size; i++)
+        {
+            uint32_t insn = code[i];
+            if ((insn & 0x9f00001f) == 0x90000008)                              // adrp x8
+            {
+                int64_t imm = ((insn >> 29) & 3) | (((int64_t)(insn >> 5) & 0x7ffff) << 2);
+                if (imm & (1 << 20)) imm -= 1 << 21;
+                page = ((uintptr_t)&code[i] & ~(uintptr_t)0xfff) + (imm << 12);
+            }
+            else if ((insn & 0xffc003ff) == 0x91000108 && page)                 // add x8, x8, #imm
+                address = page + ((insn >> 10) & 0xfff);
+            else if ((insn & 0xffe0001f) == 0x5280000a)                         // mov w10, #imm
+                elem = (insn >> 5) & 0xffff;
+        }
+        if (!address || elem != def.elemSize) return false;
+        def.store = (uint8_t*)address;
+        return true;
+    }
+
+    void* AddExtra(StoreDef& def, int id)
+    {
+        if (*(int32_t*)def.store < (int32_t)def.vanilla || !def.extra)
+            return def.orig(id);
+        if (id < 0 || id >= kModelIds || def.extraCount >= def.extraSize)
+        {
+            LOG("%s: no room for model %d (%u more than the game's %u), stopping", def.key, id, def.extraCount, def.vanilla);
+            abort();     // the game would write past the store and fail later, somewhere unrelated
+        }
+        if (!def.extraCount) LOG("%s: the game's %u are full, model %d and later use the extra room", def.key, def.vanilla, id);
+        auto entry = def.extra + (size_t)def.extraCount++ * def.elemSize;
+        memcpy(entry, def.pristine, def.elemSize);
+        auto vtable = *(void (***)(void*))entry;
+        vtable[7](entry);
+        modelInfoPtrs[id] = entry;
+        return entry;
+    }
+
+    template<size_t I> void* AddHook(int id) { return AddExtra(stores[I], id); }
+    template<size_t... I> constexpr auto MakeAddHooks(std::index_sequence<I...>)
+    {
+        return std::array<void* (*)(int), sizeof...(I)>{ &AddHook<I>... };
+    }
+    const auto addHooks = MakeAddHooks(std::make_index_sequence<std::size(stores)>());
+
+    void (*ModelShutDown_orig)();
+    void ModelShutDown()
+    {
+        ModelShutDown_orig();
+        for (auto& def : stores)
+        {
+            for (uint32_t i = 0; i < def.extraCount; i++)
+            {
+                auto entry = def.extra + (size_t)i * def.elemSize;
+                (*(void (***)(void*))entry)[8](entry);
+            }
+            def.extraCount = 0;
+        }
+    }
+
+    void (*ModelInitialise_orig)();
+    void ModelInitialise()
+    {
+        for (auto& def : stores) def.extraCount = 0;
+        ModelInitialise_orig();
+    }
+
+    void SetupStores()
+    {
+        modelInfoPtrs = (void**)xdl_sym(g_game, "_ZN10CModelInfo16ms_modelInfoPtrsE", nullptr);
+        if (!modelInfoPtrs) { LOG("model stores: ms_modelInfoPtrs not found, left as they are"); return; }
+        bool any = false;
+        for (size_t i = 0; i < std::size(stores); i++)
+        {
+            auto& def = stores[i];
+            uint32_t want = def.setting == 0 ? 0 : def.setting < 0 ? def.ceiling : std::min<uint32_t>(def.setting, def.ceiling);
+            if (want <= def.vanilla) continue;
+            if (!DecodeStore(def)) { LOG("%s: add function changed, left as it is", def.key); continue; }
+            // the last entry is untouched until the store is full, and the game hasn't added any model yet
+            def.pristine = (uint8_t*)malloc(def.elemSize);
+            def.extraSize = want - def.vanilla;
+            def.extra = (uint8_t*)calloc(def.extraSize, def.elemSize);
+            if (!def.pristine || !def.extra) { LOG("%s: no memory, left as it is", def.key); continue; }
+            memcpy(def.pristine, def.store + 8 + (size_t)(def.vanilla - 1) * def.elemSize, def.elemSize);
+            if (!shadowhook_hook_sym_name(kGame, def.add, (void*)addHooks[i], (void**)&def.orig))
+            {
+                LOG("%s hook failed: %s", def.add, shadowhook_to_errmsg(shadowhook_get_errno()));
+                free(def.extra); def.extra = nullptr;
+                continue;
+            }
+            any = true;
+            LOG("%s: %u -> %u (%d in use)", def.key, def.vanilla, want, *(int32_t*)def.store);
+        }
+        if (any)
+        {
+            Hook("_ZN10CModelInfo8ShutDownEv", ModelShutDown, &ModelShutDown_orig);
+            Hook("_ZN10CModelInfo10InitialiseEv", ModelInitialise, &ModelInitialise_orig);
+        }
+    }
+
     template<class F> void Hook(const char* name, F* repl, F** orig)
     {
         if (!shadowhook_hook_sym_name(kGame, name, (void*)repl, (void**)orig))
@@ -287,6 +477,11 @@ namespace
         "Objects = unlimited\n"
         "Dummys = unlimited\n"
         "ColModel = unlimited\n"
+        "; Peds and vehicles that can exist at once. The game doesn't spawn more by itself; scripts and mods can create\n"
+        "; more. Peds and PedIntelligence are one count (the smaller applies, 0 on either keeps both).\n"
+        "Peds = unlimited\n"
+        "PedIntelligence = unlimited\n"
+        "Vehicles = unlimited\n"
         "; AI: tasks, events and routes of peds\n"
         "Task = unlimited\n"
         "Event = unlimited\n"
@@ -309,7 +504,18 @@ namespace
         "VisibleEntityPtrs = unlimited\n"
         "VisibleLodPtrs = unlimited\n"
         "InvisibleEntityPtrs = unlimited\n"
-        "VisibleSuperLodPtrs = unlimited\n";
+        "VisibleSuperLodPtrs = unlimited\n"
+        "; IDE definitions of each kind (objs, objs with damage, LODs, tobj, weap, hier/anim, cars, peds). Still limited\n"
+        "; by the game's 20000 model ids. New car and ped ids need more than this (handling, colours, audio).\n"
+        "AtomicModels = unlimited\n"
+        "DamageAtomicModels = unlimited\n"
+        "LodAtomicModels = unlimited\n"
+        "TimeModels = unlimited\n"
+        "LodTimeModels = unlimited\n"
+        "WeaponModels = unlimited\n"
+        "ClumpModels = unlimited\n"
+        "VehicleModels = unlimited\n"
+        "PedModels = unlimited\n";
 
     void LoadConfig()
     {
@@ -334,6 +540,9 @@ namespace
                               : strchr(val, '%') ? ram / 100 * std::max(0, std::min(100, atoi(val)))
                               : (int64_t)std::max(0, atoi(val)) << 20;
             }
+            for (auto& def : stores)
+                if (!strcasecmp(key, def.key))
+                    def.setting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
             for (auto& def : arrays)
                 if (!strcasecmp(key, def.key))
                     def.setting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
@@ -351,12 +560,16 @@ __attribute__((constructor)) static void OpenLAInit()
     if (!BuildIdMatches()) { LOG("not GTA San Andreas 2.11 arm64; nothing changed"); return; }
     LoadConfig();
     Hook(kPools, Pools, &Pools_orig);
+    Hook("_ZN6CPools9GetPedRefEP4CPed", PedRef, &PedRef_orig);
+    Hook("_ZN6CPools13GetVehicleRefEP8CVehicle", VehicleRef, &VehicleRef_orig);
+    Hook("_ZN6CPools12GetObjectRefEP7CObject", ObjectRef, &ObjectRef_orig);
     Hook(kQuadTree, QuadTree, &QuadTree_orig);
     Hook(kVehicles, Vehicles, &Vehicles_orig);
     Hook(kEnvMap, EnvMap, &EnvMap_orig);
     memoryAvailable = (int32_t*)xdl_sym(g_game, "_ZN10CStreaming18ms_memoryAvailableE", nullptr);
     Hook("_ZN10CStreaming5Init2Ev", Init2, &Init2_orig);
     LOG("hooks installed");
+    SetupStores();
     if (ReadRelocations())
         for (auto& def : arrays) Move(def);
     else
