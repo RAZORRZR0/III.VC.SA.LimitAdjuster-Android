@@ -565,6 +565,42 @@ namespace
         LOG("EntityIpl: %u -> %u", kIplTableVanilla, iplCapacity);
     }
 
+    // ---- texture streaming (TextureStreamRate, TextureStreamTexels) ----
+    // Textures load as small mips first; TextureDatabaseRuntime::UpdateStreaming swaps in the full ones at 512000
+    // texels per second of frame time and keeps at most 47M full texels, dropping the oldest above that. HD texture
+    // mods need far more of both: walls, fences and the HUD stay blurry or keep reloading. The rate scales the frame
+    // time passed in; the cap hides the extra texels from the function's count while it runs.
+    float texRate = 8;
+    int64_t texSetting = -1;            // millions of texels; -1 auto, 0 the game's own
+    uint32_t texExtra = 0;
+    uint32_t* storedTexels;
+    void (*UpdateTex_orig)(float, bool);
+    void UpdateTex(float dt, bool all)
+    {
+        uint32_t hide = std::min(*storedTexels, texExtra);
+        *storedTexels -= hide;
+        UpdateTex_orig(dt * texRate, all);
+        *storedTexels += hide;
+    }
+
+    void SetupTextures()
+    {
+        constexpr int64_t kVanilla = 0x2d00000;     // the game's cap in UpdateStreaming
+        int64_t ram = (int64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
+        int64_t cap = texSetting < 0 ? std::min<int64_t>(ram / 64, 512 << 20) : texSetting << 20;
+        texExtra = (uint32_t)std::max<int64_t>(0, std::min<int64_t>(cap, 2000LL << 20) - kVanilla);
+        if (texRate <= 1 && !texExtra) return;
+        if (!(storedTexels = (uint32_t*)xdl_sym(g_game, "_ZN22TextureDatabaseRuntime12storedTexelsE", nullptr)))
+        {
+            LOG("Texture streaming: storedTexels not found, left as it is");
+            return;
+        }
+        texRate = std::max(1.0f, texRate);
+        Hook("_ZN22TextureDatabaseRuntime15UpdateStreamingEfb", UpdateTex, &UpdateTex_orig);
+        LOG("Texture streaming: rate x%.1f, %lld -> %lld million texels", texRate, (long long)(kVanilla >> 20),
+            (long long)((kVanilla + texExtra) >> 20));
+    }
+
     // ---- collision cache (cinfo.bin) ----
     // CColAccel::startCache replays cinfo.bin, the collision and IPL data an earlier start saved, when the file exists
     // and bDontBuildPaths is set. It is only right for the exact map data that wrote it: after map mods are added,
@@ -705,7 +741,12 @@ namespace
         "VehicleModels = unlimited\n"
         "PedModels = unlimited\n"
         "; IPL files with instances (gta.dat's and those map mods add); the game holds 40. Up to 4096.\n"
-        "EntityIpl = unlimited\n";
+        "EntityIpl = unlimited\n"
+        "; Full-size textures: how fast they replace the small ones that load first (times the game's 512000 texels a\n"
+        "; second) and how many millions of texels stay loaded (auto: RAM / 64 bytes, up to 512; 0 = the game's 45).\n"
+        "; HD texture mods need both raised, or walls and the HUD stay blurry and keep reloading.\n"
+        "TextureStreamRate = 8\n"
+        "TextureStreamTexels = auto\n";
 
     void LoadConfig()
     {
@@ -730,6 +771,8 @@ namespace
                               : strchr(val, '%') ? ram / 100 * std::max(0, std::min(100, atoi(val)))
                               : (int64_t)std::max(0, atoi(val)) << 20;
             }
+            if (!strcasecmp(key, "TextureStreamRate")) texRate = atof(val);
+            if (!strcasecmp(key, "TextureStreamTexels")) texSetting = !strcasecmp(val, "auto") ? -1 : std::max(0, atoi(val));
             if (!strcasecmp(key, "EntityIpl"))
                 iplSetting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
             for (auto& def : stores)
@@ -764,6 +807,7 @@ __attribute__((constructor)) static void OpenLAInit()
     SetupStores();
     SetupIpl();
     SetupCache();
+    SetupTextures();
     if (ReadRelocations())
         for (auto& def : arrays) Move(def);
     else

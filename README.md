@@ -33,6 +33,8 @@ The pools of `[SALIMITS]`, with the same keys and values as the PC version (`unl
 | TimeModels, LodTimeModels, WeaponModels, ClumpModels | 169, 1, 51, 92 | 20000 |
 | VehicleModels, PedModels | 212, 278 | 20000 |
 | EntityIpl (IPL files with instances; also the collision cache's per-file counts) | 40 (cache: 64) | 4096 |
+| TextureStreamRate (how fast full-size textures replace the small ones, x 512000 texels/s) | 1 | 8 (default) |
+| TextureStreamTexels (millions of full-size texels kept loaded) | 45 | auto: RAM / 64 bytes, up to 512 |
 | MemoryAvailable (streaming memory, MB) | 50 (15 on low-spec devices) | auto: a sixteenth of the RAM, up to 512 |
 
 `MemoryAvailable` also takes a number of MB or a share of the RAM (`25%`); `0` keeps the game's own.
@@ -65,6 +67,10 @@ Collision cache: `cinfo.bin` saves collision and IPL data so later starts load f
 that wrote it: after a map mod is added, changed or removed, the game crashes reading it. The plugin keys the cache
 on the files of the `modloader` folder and of the game folder's `data/` (name, size, time), in `cinfo.key` next to
 the plugin. When the key changes, the game builds the cache again for that start.
+
+Texture streaming: the mobile game loads textures as small mips first and swaps in the full ones at a fixed rate,
+keeping a fixed number of full texels. HD texture mods run out of both, so walls, fences and the HUD stay blurry
+or keep reloading (pop-in). `TextureStreamRate` scales the rate and `TextureStreamTexels` raises the cap.
 
 Not ported yet: the other limits (alpha lists, coronas, shadows, lights, effects, water, script space). Their keys are ignored.
 
