@@ -22,6 +22,7 @@
 #include <dirent.h>
 #include <string>
 #include <vector>
+#include <new>
 #include <shadowhook.h>
 #include <xdl.h>
 
@@ -208,11 +209,38 @@ namespace
     uint64_t (*EnvMap_orig)();
     uint64_t EnvMap() { uint64_t r = EnvMap_orig(); ResizeFrom(kEnvMap); return r; }
 
+    // Entities with a model instance (RwObject) are kept in a fixed list: when it is full, CStreaming::AddEntity deletes
+    // the oldest one's instance to make room. 2.11 makes it 1500 long (PC: 12000); with map mods and a long draw
+    // distance more than that are in view, so every camera turn deletes instances and creates them again. -1 unlimited,
+    // 0 the game's own, else a count.
+    struct Link { void* data; Link* prev; Link* next; };
+    struct LinkList { Link usedHead, usedTail, freeHead, freeTail; Link* links; };
+    static_assert(sizeof(LinkList) == 0x68);
+    constexpr int32_t kRwObjectsVanilla = 1500, kRwObjectsCeiling = 20000;
+    int32_t rwObjectsSetting = -1;
+    LinkList* rwObjects;
+    void ResizeRwObjects()
+    {
+        const int32_t want = rwObjectsSetting < 0 ? kRwObjectsCeiling : rwObjectsSetting;
+        LinkList& l = *rwObjects;
+        // Only the empty list as Init2 leaves it: entities hold pointers to their link once added
+        if (want <= kRwObjectsVanilla || !l.links || l.usedHead.next != &l.usedTail) return;
+        Link* links = new (std::nothrow) Link[want];
+        if (!links) return;
+        // shortcut: the game's 36 KB array is not freed, so it is never freed with an allocator other than its own
+        l.links = links;
+        l.freeHead.next = &links[0]; links[0].prev = &l.freeHead;
+        for (int32_t i = 0; i < want - 1; i++) { links[i].next = &links[i + 1]; links[i + 1].prev = &links[i]; }
+        links[want - 1].next = &l.freeTail; l.freeTail.prev = &links[want - 1];
+        LOG("RwObjectInstances: %d -> %d", kRwObjectsVanilla, want);
+    }
+
     int32_t* memoryAvailable;
     void (*Init2_orig)();
     void Init2()
     {
         Init2_orig();
+        if (rwObjects && rwObjectsSetting) ResizeRwObjects();
         if (!memorySetting || !memoryAvailable) return;
         int64_t ram = (int64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
         // auto: a sixteenth of the RAM, at most 512 MB (256 MB on a 4 GB phone)
@@ -894,6 +922,9 @@ namespace
         "; Streaming memory for models in MB: auto (a sixteenth of the RAM, up to 512), a number, a share of the RAM\n"
         "; (25%), or 0 for the game's own 50. When it is full, the game drops models and loads them again (pop-in).\n"
         "MemoryAvailable = auto\n"
+        "; Entities with their model loaded at once; the game's 1500 runs out with map mods, and turning the camera then\n"
+        "; stutters as models are deleted and made again\n"
+        "RwObjectInstances = unlimited\n"
         "; Entities the renderer lists every frame; a long draw distance runs these out first\n"
         "VisibleEntityPtrs = unlimited\n"
         "VisibleLodPtrs = unlimited\n"
@@ -962,6 +993,8 @@ namespace
                 if (!strcasecmp(key, k.name)) *k.value = std::max(0, atoi(val));
             if (!strcasecmp(key, "TextureStreamRate")) texRate = atof(val);
             if (!strcasecmp(key, "TextureStreamTexels")) texSetting = !strcasecmp(val, "auto") ? -1 : std::max(0, atoi(val));
+            if (!strcasecmp(key, "RwObjectInstances"))
+                rwObjectsSetting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
             if (!strcasecmp(key, "EntityIpl"))
                 iplSetting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
             for (auto& def : stores)
@@ -991,6 +1024,7 @@ __attribute__((constructor)) static void OpenLAInit()
     Hook(kVehicles, Vehicles, &Vehicles_orig);
     Hook(kEnvMap, EnvMap, &EnvMap_orig);
     memoryAvailable = (int32_t*)xdl_sym(g_game, "_ZN10CStreaming18ms_memoryAvailableE", nullptr);
+    rwObjects = (LinkList*)xdl_sym(g_game, "_ZN10CStreaming20ms_rwObjectInstancesE", nullptr);
     Hook("_ZN10CStreaming5Init2Ev", Init2, &Init2_orig);
     LOG("hooks installed");
     SetupStores();

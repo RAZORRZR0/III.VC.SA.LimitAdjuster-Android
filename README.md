@@ -28,6 +28,7 @@ The pools of `[SALIMITS]`, with the same keys and values as the PC version (`unl
 | VehicleStructs (vehicle models loaded at once) | 50 | 2000 |
 | QuadTreeNodes | 400 | 100000 |
 | EnvMapMaterials, EnvMapAtomics, SpecMapMaterials | 4096, 1024, 4096 | 200000, 100000, 200000 |
+| RwObjectInstances (entities with their model loaded; when full, turning the camera deletes and remakes models) | 1500 | 20000 |
 | VisibleEntityPtrs, VisibleLodPtrs, InvisibleEntityPtrs, VisibleSuperLodPtrs | 1000, 1000, 150, 50 | 20000 |
 | AtomicModels, DamageAtomicModels, LodAtomicModels | 14000, 70, 1 | 20000 |
 | TimeModels, LodTimeModels, WeaponModels, ClumpModels | 169, 1, 51, 92 | 20000 |
