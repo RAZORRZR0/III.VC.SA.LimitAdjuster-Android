@@ -310,20 +310,21 @@ namespace
         return true;
     }
 
-    void Move(ArrayDef& def)
+    // returns the new array, or null when the array stays where it is
+    uint8_t* Move(ArrayDef& def)
     {
-        if (def.setting == 0) return;
+        if (def.setting == 0) return nullptr;
         size_t symSize = 0;
         auto old = (uint8_t*)xdl_sym(g_game, def.symbol, &symSize);
         uint32_t want = def.setting < 0 ? def.ceiling : std::min<uint32_t>(def.setting, def.ceiling);
         if (!old || symSize != (size_t)def.vanilla * def.elemSize)
         {
             LOG("%s: not the expected array, left as it is", def.key);
-            return;
+            return nullptr;
         }
-        if (want <= def.vanilla) return;
+        if (want <= def.vanilla) return nullptr;
         auto copy = (uint8_t*)calloc(want, def.elemSize);
-        if (!copy) return;
+        if (!copy) return nullptr;
         memcpy(copy, old, symSize);
         int moved = 0;
         for (size_t i = 0; i < g_relaCount; i++)
@@ -331,8 +332,9 @@ namespace
             auto slot = (void**)(g_base + g_rela[i].r_offset);
             if (*slot == old && WritePointer(slot, copy)) moved++;
         }
-        if (!moved) { free(copy); LOG("%s: no reference found, left as it is", def.key); return; }
+        if (!moved) { free(copy); LOG("%s: no reference found, left as it is", def.key); return nullptr; }
         LOG("%s: %u -> %u (%d references)", def.key, def.vanilla, want, moved);
+        return copy;
     }
 
     template<class F> void Hook(const char* name, F* repl, F** orig);
@@ -527,6 +529,39 @@ namespace
         return true;
     }
 
+    // whether the "adrp xN; add xN, xN, #lo" pair at p can be made to build `to` (adrp reaches +-4 GB)
+    bool AdrpReaches(const uint32_t* p, uintptr_t to)
+    {
+        int64_t pages = (int64_t)(to >> 12) - (int64_t)((uintptr_t)p >> 12);
+        return pages >= -(1 << 20) && pages < (1 << 20);
+    }
+
+    bool RepointAdrpAdd(uint32_t* p, uintptr_t to)
+    {
+        int64_t pages = (int64_t)(to >> 12) - (int64_t)((uintptr_t)p >> 12);
+        uint32_t code[2] = {
+            0x90000000u | ((uint32_t)(pages & 3) << 29) | ((uint32_t)((pages >> 2) & 0x7ffff) << 5) | (p[0] & 31),
+            (p[1] & 0xffc003ff) | (uint32_t)((to & 0xfff) << 10) };
+        return AdrpReaches(p, to) && WriteCode(p, code, 2);
+    }
+
+    // the one instruction of a function that is `cmp xN, #imm` (any N); null if none or several
+    uint32_t* FindCmp(const char* function, uint32_t imm)
+    {
+        size_t size = 0;
+        auto f = (uint32_t*)xdl_sym(g_game, function, &size);
+        uint32_t* found = nullptr;
+        for (size_t i = 0; f && i < size / 4; i++)
+            if ((f[i] & 0xfffffc1f) == (0xf100001fu | imm << 10)) { if (found) return nullptr; found = f + i; }
+        return found;
+    }
+
+    bool SetCmp(uint32_t* p, uint32_t imm)
+    {
+        uint32_t insn = (*p & 0xffc003ff) | (imm & 0xfff) << 10;
+        return WriteCode(p, &insn, 1);
+    }
+
     void SetupIpl()
     {
         if (iplSetting == 0) return;
@@ -553,10 +588,7 @@ namespace
         }
         auto ours = (uintptr_t)iplTable;
         for (auto p : sites)
-        {
-            int64_t d = (int64_t)(ours >> 12) - (int64_t)((uintptr_t)p >> 12);
-            if (d < -(1 << 20) || d >= (1 << 20)) { LOG("EntityIpl: new table out of adrp range, left as it is"); return; }
-        }
+            if (!AdrpReaches(p, ours)) { LOG("EntityIpl: new table out of adrp range, left as it is"); return; }
         // the count is the int GetNewIplEntityIndexArray loads: "ldrsw x8, [xN, #imm]" from an adrp page
         iplCount = nullptr;
         for (size_t i = 0; i + 1 < size / 4 && f; i++)
@@ -581,16 +613,98 @@ namespace
 
         memcpy(iplTable, (void*)table, kIplTableVanilla * sizeof(void*));
         for (auto p : sites)
-        {
-            uint32_t code[2] = { 0, (p[1] & 0xffc003ff) | (uint32_t)((ours & 0xfff) << 10) };
-            int64_t pages = (int64_t)(ours >> 12) - (int64_t)((uintptr_t)p >> 12);
-            code[0] = 0x90000000u | ((uint32_t)(pages & 3) << 29) | ((uint32_t)((pages >> 2) & 0x7ffff) << 5) | (p[0] & 31);
-            if (!WriteCode(p, code, 2)) { LOG("EntityIpl: cannot write code"); abort(); }   // half-moved table
-        }
+            if (!RepointAdrpAdd(p, ours)) { LOG("EntityIpl: cannot write code"); abort(); }   // half-moved table
         uint32_t mov = 0x52800000 | ((iplCapacity * 4) << 5);         // mov w0, #capacity*4
         if (!WriteCode(movSize, &mov, 1)) LOG("EntityIpl: collision cache left at %u sections", kIplSectionsVanilla);
         Hook("_ZN9CIplStore25GetNewIplEntityIndexArrayEi", NewIplArray, &NewIplArray_orig);
         LOG("EntityIpl: %u -> %u", kIplTableVanilla, iplCapacity);
+    }
+
+    // ---- IMG archives (ImgArchives) ----
+    // CStreaming::ms_files holds 8 images { char name[40]; bool notPlayerImg; int cdHandle; } (48 bytes); a model's
+    // CStreamingInfo keeps its image as a byte. AddImageToList (unrolled for 8) and the loop that reads every image's
+    // directory (up to 7, in LoadCdDirectory() and inlined in Init2) bound it; everything else indexes it through its GOT slot. Each image is opened with CdStreamOpen, which keeps 32
+    // OS files in a static table (its users load it with adrp/add) and their names in gCdImageNames (64 bytes each,
+    // through the GOT), and returns the file number in a handle's top byte. CdStreamClose sign-extends that byte, so
+    // there are at most 127 files.
+    constexpr uint32_t kImgVanilla = 8, kCdFilesVanilla = 32, kImgCeiling = 127, kImgFileSize = 48;
+    int32_t imgSetting = -1;
+    ArrayDef imgFilesDef { "ImgArchives", "_ZN10CStreaming8ms_filesE", kImgFileSize, kImgVanilla, kImgCeiling };
+    // CdStreamOpen's search stops at the bound and uses that slot too when all are taken: one more entry
+    ArrayDef cdNamesDef  { "ImgArchives (names)", "gCdImageNames", 64, kCdFilesVanilla, kImgCeiling + 1 };
+    uint8_t* imgFiles;
+    uint32_t imgCount;
+    void* cdFiles[kImgCeiling + 1];
+    int (*CdStreamOpen)(const char*, bool);
+
+    int AddImageToList(const char* name, bool notPlayerImg)
+    {
+        for (uint32_t i = 0; i < imgCount; i++)
+        {
+            uint8_t* file = imgFiles + (size_t)i * kImgFileSize;
+            if (file[0]) continue;
+            strncpy((char*)file, name, 39);
+            file[39] = 0;
+            int32_t handle = CdStreamOpen(name, false);
+            file[0x28] = notPlayerImg;
+            memcpy(file + 0x2c, &handle, 4);
+            if (!handle && i) LOG("ImgArchives: %s could not be opened", name);    // handle 0 is file 0, gta3
+            if (i >= kImgVanilla) LOG("ImgArchives: %u %s", i, name);
+            return (int)i;
+        }
+        LOG("ImgArchives: all %u in use, %s not loaded; raise ImgArchives", imgCount, name);
+        return 0;       // the game's own answer when full
+    }
+    int (*AddImageToList_orig)(const char*, bool);
+
+    // clears the 8 entries; the extra ones are cleared here (a restart reads gta.dat again)
+    void (*InitImageList_orig)();
+    void InitImageList()
+    {
+        memset(imgFiles + kImgVanilla * kImgFileSize, 0, (imgCount - kImgVanilla) * kImgFileSize);
+        InitImageList_orig();
+    }
+
+    void SetupImgs()
+    {
+        if (imgSetting == 0) return;
+        uint32_t want = imgSetting < 0 ? kImgCeiling : std::min<uint32_t>(imgSetting, kImgCeiling);
+        if (want <= kImgVanilla) return;
+        const char* users[] = { "_Z12CdStreamOpenPKcb", "_Z12CdStreamReadiPvjj", "_Z13CdStreamClosei", "_Z12CdStreamIniti" };
+        CdStreamOpen = (int (*)(const char*, bool))xdl_sym(g_game, users[0], nullptr);
+        uint32_t* openBound = FindCmp(users[0], kCdFilesVanilla);
+        uint32_t* dirBound = FindCmp("_ZN10CStreaming15LoadCdDirectoryEv", kImgVanilla - 1);
+        uint32_t* initBound = FindCmp("_ZN10CStreaming5Init2Ev", kImgVanilla - 1);
+        if (!CdStreamOpen || !openBound || !dirBound || !initBound) { LOG("ImgArchives: code changed, left as it is"); return; }
+
+        // the file table is CdStreamOpen's first adrp/add pair; each user builds it once
+        size_t size = 0;
+        auto open = (const uint32_t*)CdStreamOpen;
+        xdl_sym(g_game, users[0], &size);
+        uintptr_t table = 0;
+        for (size_t i = 0; !table && i + 1 < size / 4; i++) table = AdrpAdd(open + i);
+        std::vector<uint32_t*> sites;
+        for (auto name : users)
+        {
+            auto p = (uint32_t*)xdl_sym(g_game, name, &size);
+            int found = 0;
+            for (size_t i = 0; p && i + 1 < size / 4; i++)
+                if (AdrpAdd(p + i) == table && AdrpReaches(p + i, (uintptr_t)cdFiles)) { sites.push_back(p + i); found++; }
+            if (!table || found != 1) { LOG("ImgArchives: %s uses the file table %d times, left as it is", name, found); return; }
+        }
+
+        imgFilesDef.setting = (int32_t)want;
+        cdNamesDef.setting = (int32_t)want + 1;
+        if (!Move(cdNamesDef)) return;                  // bigger name table: harmless alone
+        if (!(imgFiles = Move(imgFilesDef))) return;
+        imgCount = want;
+        memcpy(cdFiles, (void*)table, kCdFilesVanilla * sizeof(void*));
+        for (auto p : sites)
+            if (!RepointAdrpAdd(p, (uintptr_t)cdFiles)) { LOG("ImgArchives: cannot write code"); abort(); }   // half-moved
+        if (!SetCmp(openBound, want) || !SetCmp(dirBound, want - 1) || !SetCmp(initBound, want - 1)) { LOG("ImgArchives: cannot write code"); abort(); }
+        Hook("_ZN10CStreaming14AddImageToListEPKcb", AddImageToList, &AddImageToList_orig);
+        Hook("_ZN10CStreaming13InitImageListEv", InitImageList, &InitImageList_orig);
+        LOG("ImgArchives: %u -> %u", kImgVanilla, want);
     }
 
     // ---- texture streaming (TextureStreamRate, TextureStreamTexels) ----
@@ -943,6 +1057,8 @@ namespace
         "PedModels = unlimited\n"
         "; IPL files with instances (gta.dat's and those map mods add); the game holds 40. Up to 4096.\n"
         "EntityIpl = unlimited\n"
+        "; IMG archives (gta.dat's IMG lines and those Mod Loader adds); the game holds 8. Up to 127, each under 2 GB.\n"
+        "ImgArchives = unlimited\n"
         "; Full-size textures: how fast they replace the small ones that load first (times the game's 512000 texels a\n"
         "; second) and how many millions of texels stay loaded (auto: RAM / 64 bytes, up to 512; 0 = the game's 45).\n"
         "; HD texture mods need both raised, or walls and the HUD stay blurry and keep reloading.\n"
@@ -997,6 +1113,8 @@ namespace
                 rwObjectsSetting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
             if (!strcasecmp(key, "EntityIpl"))
                 iplSetting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
+            if (!strcasecmp(key, "ImgArchives"))
+                imgSetting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
             for (auto& def : stores)
                 if (!strcasecmp(key, def.key))
                     def.setting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
@@ -1033,7 +1151,10 @@ __attribute__((constructor)) static void OpenLAInit()
     SetupTextures();
     Streaming::Setup();
     if (ReadRelocations())
+    {
         for (auto& def : arrays) Move(def);
+        SetupImgs();
+    }
     else
-        LOG("no relocation table; render lists left as they are");
+        LOG("no relocation table; render lists and IMG archives left as they are");
 }

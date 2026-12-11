@@ -34,6 +34,7 @@ The pools of `[SALIMITS]`, with the same keys and values as the PC version (`unl
 | TimeModels, LodTimeModels, WeaponModels, ClumpModels | 169, 1, 51, 92 | 20000 |
 | VehicleModels, PedModels | 212, 278 | 20000 |
 | EntityIpl (IPL files with instances; also the collision cache's per-file counts) | 40 (cache: 64) | 4096 |
+| ImgArchives (IMG archives: gta.dat's IMG lines and Mod Loader's; each under 2 GB) | 8 | 127 |
 | TextureStreamRate (how fast full-size textures replace the small ones, x 512000 texels/s) | 1 | 8 (default) |
 | TextureStreamTexels (millions of full-size texels kept loaded) | 45 | auto: RAM / 64 bytes, up to 512 |
 | MemoryAvailable (streaming memory, MB) | 50 (15 on low-spec devices) | auto: a sixteenth of the RAM, up to 512 |
@@ -68,6 +69,13 @@ Collision cache: `cinfo.bin` saves collision and IPL data so later starts load f
 that wrote it: after a map mod is added, changed or removed, the game crashes reading it. The plugin keys the cache
 on the files of the `modloader` folder and of the game folder's `data/` (name, size, time), in `cinfo.key` next to
 the plugin. When the key changes, the game builds the cache again for that start.
+
+`ImgArchives`: `CStreaming::ms_files` (8 images) moves through its GOT relocations; `AddImageToList` (unrolled for 8)
+is replaced and the bound of the loop that reads each image's directory raised (in `LoadCdDirectory()` and inlined in
+`Init2`). CdStream keeps the OS files in a table of 32, which
+moves by repointing the `adrp`/`add` of its four users and raising `CdStreamOpen`'s bound; its name table moves through
+the GOT. A file handle keeps the file number in its top byte, which `CdStreamClose` sign-extends: 127 at most. The game
+seeks with a 32-bit offset, so each IMG must be under 2 GB.
 
 Texture streaming: the mobile game loads textures as small mips first and swaps in the full ones at a fixed rate,
 keeping a fixed number of full texels. HD texture mods run out of both, so walls, fences and the HUD stay blurry
