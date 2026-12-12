@@ -1807,7 +1807,7 @@ namespace
         void* vtAtomic; void* vtTime; void* vtDamage;
         void (*RequestModel)(int, int);
         void (*RemoveModel)(int);
-        void (*LoadAllRequested)(bool);
+        int32_t* numRequested;
         bool (*RemoveLeastUsed)(unsigned);
 
         uint8_t* Info(int id) { return infos + (size_t)id * kInfoSize; }
@@ -1816,44 +1816,62 @@ namespace
         // the preload stops at three quarters of the limit, leaving the rest to stream the map around the player
         bool RoomLeft() { return *memoryUsed < *memoryAvailable - *memoryAvailable / 4; }
 
-        void Preload(const int* ids, int count, const char* what, uint32_t maxSectors)
+        // The preload runs alongside the game: a few requests at a time, loaded by the game's own streaming. Loading all
+        // of them before the first frame (LoadAllRequested every 64 models) held the loading screen ~12 s, mostly
+        // waiting for full-size texture uploads; now the far map fills in over the first seconds of play.
+        const int kInFlight = 64;                   // our requests are made while the game has fewer than this pending
+        struct Job { const char* what; uint32_t maxSectors; int begin, end, done, skipped; };
+        Job jobs[2]; int jobCount, jobAt, queuePos;
+        int queue[kModels + kAnims];
+
+        void PreloadStep()
         {
-            int done = 0, skipped = 0, batch = 0;
-            for (int i = 0; i < count; i++)
+            while (jobAt < jobCount && *numRequested < kInFlight)
             {
-                int id = ids[i];
+                Job& j = jobs[jobAt];
+                bool full = queuePos < j.end && !RoomLeft();
+                if (queuePos == j.end || full)
+                {
+                    if (full) LOG("%s preload stopped at three quarters of MemoryAvailable", j.what);
+                    LOG("%s preloaded: %d (%d too big), streaming memory %lld of %lld MB", j.what, j.done, j.skipped,
+                        (long long)MB(*memoryUsed), (long long)MB(*memoryAvailable));
+                    if (++jobAt < jobCount) queuePos = jobs[jobAt].begin;
+                    continue;
+                }
+                int id = queue[queuePos++];
                 uint32_t sectors; memcpy(&sectors, Info(id) + kInfoSectors, 4);
                 if (!sectors || Info(id)[kInfoState] == 1) continue;
-                if (sectors >= maxSectors) { skipped++; continue; }
-                if (!RoomLeft()) { LOG("%s preload stopped at three quarters of MemoryAvailable", what); break; }
+                if (sectors >= j.maxSectors) { j.skipped++; continue; }
                 RequestModel(id, kGameRequired);    // game-required: never dropped
-                done++;
-                if (++batch == 64) { LoadAllRequested(false); batch = 0; }
+                j.done++;
             }
-            if (batch) LoadAllRequested(false);
-            LOG("%s preloaded: %d (%d too big), streaming memory %lld of %lld MB", what, done, skipped,
-                (long long)MB(*memoryUsed), (long long)MB(*memoryAvailable));
         }
 
         bool preloaded;
         void PreloadAll()
         {
-            static int ids[kModels];
             static uint8_t seen[kModels];
             int n = 0;
+            jobCount = jobAt = 0;
             memset(seen, 0, sizeof seen);
-            for (int l = 0; l < kLodLists; l++)
-                for (auto node = (void**)lodLists[l]; node; node = (void**)node[1])
-                {
-                    int16_t id; memcpy(&id, (uint8_t*)node[0] + kEntityModel, 2);
-                    if (id >= 0 && id < modelIds && !seen[id]) { seen[id] = 1; ids[n++] = id; }
-                }
-            if (preloadLods) Preload(ids, n, "LODs", (uint32_t)std::max(1, preloadLodMaxKB / 2));   // IMG sectors are 2 KB
+            if (preloadLods)
+            {
+                for (int l = 0; l < kLodLists; l++)
+                    for (auto node = (void**)lodLists[l]; node; node = (void**)node[1])
+                    {
+                        int16_t id; memcpy(&id, (uint8_t*)node[0] + kEntityModel, 2);
+                        if (id >= 0 && id < modelIds && !seen[id]) { seen[id] = 1; queue[n++] = id; }
+                    }
+                jobs[jobCount++] = { "LODs", (uint32_t)std::max(1, preloadLodMaxKB / 2), 0, n, 0, 0 };   // IMG sectors are 2 KB
+            }
             if (preloadAnims)
             {
-                for (int i = 0; i < kAnims; i++) ids[i] = AnimFirst() + i;
-                Preload(ids, kAnims, "Animations", UINT32_MAX);
+                int begin = n;
+                for (int i = 0; i < kAnims; i++) queue[n++] = AnimFirst() + i;
+                jobs[jobCount++] = { "Animations", UINT32_MAX, begin, n, 0, 0 };
             }
+            queuePos = jobCount ? jobs[0].begin : 0;
+            LOG("Preload of %d models started", n);
         }
 
         // shortcut: the timer counts from when the last entity let go, not by distance to the drawing range as the PC
@@ -1902,6 +1920,7 @@ namespace
             Process_orig();
             uint32_t now = *timeMs;
             if (!preloaded && now > 0) { preloaded = true; PreloadAll(); lastUnused = lastFree = lastRss = now; }
+            PreloadStep();
             if (now < lastUnused) lastUnused = lastFree = lastRss = now;     // a new game reset the clock
             if (unusedSec && now - lastUnused >= 1000) { lastUnused = now; UnloadUnused(now); }
             if (maxRamMB && now - lastRss >= 1000) { lastRss = now; rssMB = RssMB(); }
@@ -1917,9 +1936,9 @@ namespace
 
         // a started or loaded game preloads again
         void (*Init3_orig)(const char*);
-        void Init3(const char* dat) { Init3_orig(dat); preloaded = false; }
+        void Init3(const char* dat) { Init3_orig(dat); preloaded = false; jobCount = 0; }
         void (*Restart_orig)();
-        void Restart() { Restart_orig(); preloaded = false; }
+        void Restart() { Restart_orig(); preloaded = false; jobCount = 0; }
 
         void Setup()
         {
@@ -1937,10 +1956,10 @@ namespace
             vtAtomic = vt("_ZTV16CAtomicModelInfo"); vtTime = vt("_ZTV14CTimeModelInfo"); vtDamage = vt("_ZTV22CDamageAtomicModelInfo");
             RequestModel = sym<void(*)(int, int)>("_ZN10CStreaming12RequestModelEii");
             RemoveModel = sym<void(*)(int)>("_ZN10CStreaming11RemoveModelEi");
-            LoadAllRequested = sym<void(*)(bool)>("_ZN10CStreaming22LoadAllRequestedModelsEb");
+            numRequested = sym<int32_t*>("_ZN10CStreaming21ms_numModelsRequestedE");
             RemoveLeastUsed = sym<bool(*)(unsigned)>("_ZN10CStreaming20RemoveLeastUsedModelEj");
             if (!(infos && infoBase && startLoaded && endLoaded && modelInfos && lodLists && memoryUsed && memoryAvailable
-                  && timeMs && vtAtomic && vtTime && vtDamage && RequestModel && RemoveModel && LoadAllRequested && RemoveLeastUsed))
+                  && timeMs && vtAtomic && vtTime && vtDamage && RequestModel && RemoveModel && numRequested && RemoveLeastUsed))
             {
                 LOG("Map streaming: a game symbol is missing, left as it is");
                 return;

@@ -127,7 +127,7 @@ Natália, written anew from its documented behaviour):
 
 | Key | Default | Effect |
 |---|---|---|
-| `PreloadLods` | 1 | Loads all LODs when a game starts or loads, so the far map has no holes (stops at 3/4 of `MemoryAvailable`) |
+| `PreloadLods` | 1 | Loads all LODs in the background once a game starts or loads, so the far map has no holes (stops at 3/4 of `MemoryAvailable`) |
 | `PreloadLodMaxKB` | 100 | LODs this size or bigger are left to the game |
 | `PreloadAnims` | 0 | Also loads all IFP animation files |
 | `UnloadUnusedAfter` | 60 | Scenery no entity has used for this many seconds is unloaded (min 30, 0 = off) |
