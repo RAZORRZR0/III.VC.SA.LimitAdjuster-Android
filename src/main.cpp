@@ -9,6 +9,7 @@
 #include <android/log.h>
 #include <link.h>
 #include <malloc.h>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -55,8 +56,8 @@ namespace
         int32_t setting = -1;   // from the ini: -1 unlimited, 0 the game's own, else a count
     };
 
-    // Building and dummy indices are 16-bit in the game's IPL records, hence 32767. 2.11 has no replays, so peds and
-    // vehicles need no replay guard as on PC. Peds and PedIntelligence always have the same size.
+    // Buildings and dummies past 32,767 need RemoveIpl below. 2.11 has no replays, so peds and vehicles need no
+    // replay guard as on PC. Peds and PedIntelligence always have the same size.
     const char* kPools = "_ZN6CPools10InitialiseEv";
     const char* kQuadTree = "_ZN13CQuadTreeNode8InitPoolEv";
     const char* kVehicles = "_ZN17CVehicleModelInfo15SetupCommonDataEv";
@@ -69,9 +70,9 @@ namespace
         { "Vehicles",         "_ZN6CPools15ms_pVehiclePoolE",           kPools, 3176, 110,  1000 },
         { "PtrNodeDouble",    "_ZN6CPools25ms_pPtrNodeDoubleLinkPoolE", kPools, 24,  6000,  200000 },
         { "EntryInfoNode",    "_ZN6CPools21ms_pEntryInfoNodePoolE",     kPools, 40,  500,   200000 },
-        { "Buildings",        "_ZN6CPools16ms_pBuildingPoolE",          kPools, 96,  14000, 32767 },
+        { "Buildings",        "_ZN6CPools16ms_pBuildingPoolE",          kPools, 96,  14000, 200000 },
         { "Objects",          "_ZN6CPools14ms_pObjectPoolE",            kPools, 544, 350,   20000 },
-        { "Dummys",           "_ZN6CPools13ms_pDummyPoolE",             kPools, 96,  3500,  32767 },
+        { "Dummys",           "_ZN6CPools13ms_pDummyPoolE",             kPools, 96,  3500,  200000 },
         { "ColModel",         "_ZN6CPools16ms_pColModelPoolE",          kPools, 56,  10150, 100000 },
         { "Task",             "_ZN6CPools12ms_pTaskPoolE",              kPools, 168, 500,   50000 },
         { "Event",            "_ZN6CPools13ms_pEventPoolE",             kPools, 88,  200,   20000 },
@@ -253,6 +254,66 @@ namespace
         }
     }
 
+    // Each IPL slot (IplDef, 52 bytes) keeps the lowest and highest building and dummy index it holds as int16 (+0x22
+    // .. +0x28), written by LoadIpl, LoadIplBoundingBox and IncludeEntity (inlined) and read only by RemoveIpl, which
+    // deletes the slot's entities in that range. Past 32,767 they wrap, so RemoveIpl is replaced by one that scans the
+    // whole pools for the slot's entities (+0x4a, the IPL byte), as the game already does for objects. Slot 0 is
+    // "generic", never streamed; it keeps the game's code.
+    void (*RemoveIpl_orig)(int);
+    void (*WorldAdd)(void*);
+    void (*WorldRemove)(void*);
+    void (*RemoveCarGenerators)(uint8_t);
+    CPool **iplPool, **buildingPool, **dummyPool, **objectPool;
+
+    void RemoveFrom(CPool* pool, uint32_t elemSize, int ipl, bool object)
+    {
+        for (int32_t i = 0; i < pool->size; i++)
+        {
+            if (pool->flags[i] & 0x80) continue;
+            uint8_t* e = pool->objects + (size_t)i * elemSize;
+            if (e[0x4a] != ipl) continue;
+            if (object && *(void**)(e + 0x1e8)) WorldAdd(*(void**)(e + 0x1e8));    // the object's dummy goes back
+            WorldRemove(e);
+            (*(void (***)(void*))e)[1](e);                                         // deleting destructor
+        }
+    }
+
+    void RemoveIpl(int ipl)
+    {
+        CPool* defs = *iplPool;
+        if (ipl <= 0 || ipl >= defs->size || (defs->flags[ipl] & 0x80)
+            || ((*buildingPool)->size <= 32768 && (*dummyPool)->size <= 32768))
+            return RemoveIpl_orig(ipl);
+        defs->objects[(size_t)ipl * 0x34 + 0x2d] = 0;   // not loaded
+        RemoveFrom(*buildingPool, 96, ipl, false);
+        RemoveFrom(*objectPool, 544, ipl, true);
+        RemoveFrom(*dummyPool, 96, ipl, false);
+        RemoveCarGenerators((uint8_t)ipl);
+    }
+
+    // ---- LOD sorting ----
+    // CRenderer sorts the visible LODs with sortLODs, by the id of their first atomic's vertex arrays (geometry +0x98,
+    // its instance data, +0x5c). A PC model (Project Eagle's LODs) can be drawn before its arrays exist: the handle is
+    // 0 and emu_ArraysGetID reads address 0x30. Same order as the game, with that handle checked as the others are.
+    void* (*GetFirstAtomic)(void*);
+    uint64_t LodArraysId(const void* e)
+    {
+        uint8_t* rw = *(uint8_t**)((uint8_t*)e + 0x20);
+        if (!rw) return 0;
+        uint8_t* atomic = rw[0] == 1 ? rw : (uint8_t*)GetFirstAtomic(rw);   // RwObject type 1: an atomic, else a clump
+        uint8_t* geometry = atomic ? *(uint8_t**)(atomic + 0x30) : nullptr;
+        uint8_t* inst = geometry ? *(uint8_t**)(geometry + 0x98) : nullptr;
+        uint8_t* arrays = nullptr;
+        if (inst) memcpy(&arrays, inst + 0x5c, 8);
+        return arrays ? *(uint64_t*)(arrays + 0x30) : 0;
+    }
+    int (*sortLODs_orig)(const void*, const void*);
+    int SortLods(const void* a, const void* b)
+    {
+        uint64_t ka = LodArraysId(*(void* const*)a), kb = LodArraysId(*(void* const*)b);
+        return kb > ka ? 1 : kb < ka ? -1 : 0;
+    }
+
     // ---- arrays moved through libGame's relocations ----
     // Code reaches the game's exported arrays only through their GOT slot (R_AARCH64_GLOB_DAT), so pointing every
     // relocated pointer to the old array at a larger copy moves the array. The render lists below have no bound check
@@ -278,6 +339,7 @@ namespace
     uintptr_t g_base;
     const ElfW(Rela)* g_rela;
     size_t g_relaCount;
+    ElfW(Sym)* g_dynsym;
 
     bool ReadRelocations()
     {
@@ -292,6 +354,7 @@ namespace
                 {
                     if (d->d_tag == DT_RELA) g_rela = (const ElfW(Rela)*)(g_base + d->d_un.d_ptr);
                     if (d->d_tag == DT_RELASZ) size = d->d_un.d_val;
+                    if (d->d_tag == DT_SYMTAB) g_dynsym = (ElfW(Sym)*)(g_base + d->d_un.d_ptr);
                 }
                 g_relaCount = size / sizeof(ElfW(Rela));
             }
@@ -310,7 +373,9 @@ namespace
         return true;
     }
 
-    // returns the new array, or null when the array stays where it is
+    // returns the new array, or null when the array stays where it is. The array's exported symbol is pointed at the
+    // new one too, so plugins that look it up later (dlsym, xdl_sym) get the new array and its size; those that looked
+    // it up earlier keep the old one.
     uint8_t* Move(ArrayDef& def)
     {
         if (def.setting == 0) return nullptr;
@@ -327,12 +392,28 @@ namespace
         if (!copy) return nullptr;
         memcpy(copy, old, symSize);
         int moved = 0;
+        ElfW(Sym)* symbol = nullptr;
         for (size_t i = 0; i < g_relaCount; i++)
         {
             auto slot = (void**)(g_base + g_rela[i].r_offset);
-            if (*slot == old && WritePointer(slot, copy)) moved++;
+            if (*slot != old || !WritePointer(slot, copy)) continue;
+            moved++;
+            if (uint32_t n = ELF64_R_SYM(g_rela[i].r_info); n && g_dynsym && g_base + g_dynsym[n].st_value == (uintptr_t)old)
+                symbol = &g_dynsym[n];
         }
         if (!moved) { free(copy); LOG("%s: no reference found, left as it is", def.key); return nullptr; }
+        if (symbol)
+        {
+            long page = sysconf(_SC_PAGESIZE);
+            auto start = (uintptr_t)symbol & ~(uintptr_t)(page - 1);
+            size_t len = (uintptr_t)(symbol + 1) - start;        // the symbol may straddle two pages of the read-only segment
+            if (!mprotect((void*)start, len, PROT_READ | PROT_WRITE))
+            {
+                symbol->st_value = (uintptr_t)copy - g_base;    // wraps when the copy is below the library; so does the lookup
+                symbol->st_size = (size_t)want * def.elemSize;
+                mprotect((void*)start, len, PROT_READ | PROT_EXEC);     // it is in the library's first, R+X segment
+            }
+        }
         LOG("%s: %u -> %u (%d references)", def.key, def.vanilla, want, moved);
         return copy;
     }
@@ -373,7 +454,10 @@ namespace
         { "VehicleModels",      "_ZN10CModelInfo15AddVehicleModelEi",      1712, 212,   20000 },
         { "PedModels",          "_ZN10CModelInfo11AddPedModelEi",          120,  278,   20000 },
     };
-    constexpr int kModelIds = 20000;     // CModelInfo::ms_modelInfoPtrs
+    constexpr int kModelIdsVanilla = 20000, kStreamIdsVanilla = 26316;          // see ModelIds below
+    // 26432: CStreamingInfo links are int16, and ModelIds grows in steps of 32 (SetupModelIds)
+    constexpr int kModelIdsCeiling = kModelIdsVanilla + ((32767 - kStreamIdsVanilla) & ~31);
+    int modelIds = kModelIdsVanilla;     // CModelInfo::ms_modelInfoPtrs, as the game uses it
     void** modelInfoPtrs;
 
     // adrp xN, page / add xN, xN, #lo / mov w10, #size among the first instructions of an Add function
@@ -407,7 +491,7 @@ namespace
     {
         if (*(int32_t*)def.store < (int32_t)def.vanilla || !def.extra)
             return def.orig(id);
-        if (id < 0 || id >= kModelIds || def.extraCount >= def.extraSize)
+        if (id < 0 || id >= modelIds || def.extraCount >= def.extraSize)
         {
             LOG("%s: no room for model %d (%u more than the game's %u), stopping", def.key, id, def.extraCount, def.vanilla);
             abort();     // the game would write past the store and fail later, somewhere unrelated
@@ -707,6 +791,744 @@ namespace
         LOG("ImgArchives: %u -> %u", kImgVanilla, want);
     }
 
+    // ---- model ids (ModelIds) ----
+    // Streaming ids are one space: models 0..19999, then the TXD slots at 20000, COL 25000, IPL 25255, DAT 25511,
+    // IFP 25575, RRR 25755, SCM 26230, and four list heads at 26312..26315. CModelInfo::ms_modelInfoPtrs (a pointer per
+    // model) and CStreaming::ms_aInfoForModel (a CStreamingInfo per id) are reached only through the GOT, so they move
+    // like the arrays above, with ModelIds - 20000 more ids before the TXD slots. The game spells the bases as mov
+    // constants in the functions below (taken from this build's code; each count is checked before anything is
+    // written), plus a few byte offsets into ms_aInfoForModel. CStreamingInfo links are int16: all ids stay under
+    // 32768. CStreaming::Save and Load keep 26316 entries, so saves stay compatible.
+    int32_t modelIdsSetting = 0;
+    struct MovSite { const char* function; int32_t value; uint8_t count; };
+    const MovSite kMovSites[] =
+    {
+#include "modelids.inc"
+    };
+
+    struct Patch { uint32_t* p; uint32_t insn; };
+
+    // a movz/movn (shift 0) as a 32-bit value; false for anything else
+    bool MovValue(uint32_t i, int32_t* v)
+    {
+        if ((i & 0x1f800000) != 0x12800000 || (i >> 21 & 3)) return false;
+        uint32_t opc = i >> 29 & 3, imm = i >> 5 & 0xffff;
+        if (opc == 2) { *v = (int32_t)imm; return true; }
+        if (opc == 0) { *v = ~(int32_t)imm; return true; }
+        return false;
+    }
+
+    uint32_t EncodeMov(uint32_t old, int32_t v)     // v in [-65536, 65535]; keeps the register
+    {
+        uint32_t keep = old & 0x8000001f;
+        return v >= 0 ? keep | 0x52800000 | (uint32_t)v << 5 : keep | 0x12800000 | (uint32_t)~v << 5;
+    }
+
+    bool IsMovk(uint32_t i, uint32_t rd, uint32_t hw) { return (i & 0x7f800000) == 0x72800000 && (i & 31) == rd && (i >> 21 & 3) == hw; }
+
+    // whether a movk to the mov's register follows: the mov is then half of a bigger constant
+    bool PartOfBigger(const uint32_t* f, size_t i, size_t n)
+    {
+        for (size_t j = i + 1; j < n && j <= i + 8; j++)
+            if ((f[j] & 0x7f800000) == 0x72800000 && (f[j] & 31) == (f[i] & 31)) return true;
+        return false;
+    }
+
+    uint32_t* Function(const char* name, size_t* n)
+    {
+        size_t size = 0;
+        auto f = (uint32_t*)xdl_sym(g_game, name, &size);
+        *n = size / 4;
+        return f;
+    }
+
+    // every "mov wN, #value" of a function that isn't half of a bigger constant; exactly `count` of them
+    template<class F> bool CollectMovs(std::vector<Patch>& out, const char* function, int32_t value, int count, F encode)
+    {
+        size_t n; auto f = Function(function, &n);
+        int found = 0;
+        for (size_t i = 0; f && i < n; i++)
+        {
+            int32_t v;
+            if (!MovValue(f[i], &v) || v != value || PartOfBigger(f, i, n)) continue;
+            out.push_back({ f + i, encode(f[i], v) });
+            found++;
+        }
+        if (found != count) LOG("ModelIds: %s has %d of %d, expected %d", function, found, value, count);
+        return found == count;
+    }
+
+    // "mov wN, #lo ... movk wN, #hi, lsl #16" pairs building one of `values` (each once), made to build value + add
+    bool CollectPairs(std::vector<Patch>& out, const char* function, std::initializer_list<uint32_t> values, uint32_t add)
+    {
+        size_t n; auto f = Function(function, &n);
+        size_t found = 0;
+        for (size_t i = 0; f && i < n; i++)
+        {
+            if ((f[i] & 0x7fe00000) != 0x52800000) continue;     // movz, shift 0
+            for (size_t j = i + 1; j < n && j <= i + 16; j++)
+            {
+                if (!IsMovk(f[j], f[i] & 31, 1)) continue;
+                uint32_t v = (f[i] >> 5 & 0xffff) | (f[j] >> 5 & 0xffff) << 16;
+                if (std::find(values.begin(), values.end(), v) == values.end()) break;
+                v += add;
+                out.push_back({ f + i, (f[i] & ~(0xffffu << 5)) | (v & 0xffff) << 5 });
+                out.push_back({ f + j, (f[j] & ~(0xffffu << 5)) | (v >> 16) << 5 });
+                found++;
+                break;
+            }
+        }
+        if (found != values.size()) LOG("ModelIds: %s has %zu of %zu offsets", function, found, values.size());
+        return found == values.size();
+    }
+
+    // "add xA, xB, #hi, lsl #12" then "add xC, xA, #lo" or "ldrb wC, [xA, #lo]": an offset into ms_aInfoForModel past
+    // the models, folded into two instructions; the one such pair of the function is moved by `add` bytes
+    bool CollectFolded(std::vector<Patch>& out, const char* function, uint32_t add)
+    {
+        size_t n; auto f = Function(function, &n);
+        int found = 0;
+        for (size_t i = 0; f && i < n; i++)
+        {
+            uint32_t hi = f[i] >> 10 & 0xfff;
+            if ((f[i] & 0xffc00000) != 0x91400000 || hi < 0x61 || hi > 0x80) continue;
+            uint32_t a = f[i] & 31;
+            for (size_t j = i + 1; j < n && j <= i + 4; j++)
+            {
+                bool addImm = (f[j] & 0xffc00000) == 0x91000000, ldrb = (f[j] & 0xffc00000) == 0x39400000;
+                if (!(addImm || ldrb) || (f[j] >> 5 & 31) != a) continue;
+                uint32_t total = (hi << 12) + (f[j] >> 10 & 0xfff) + add;
+                if ((total >> 12) > 0xfff) return false;
+                out.push_back({ f + i, (f[i] & ~(0xfffu << 10)) | (total >> 12) << 10 });
+                out.push_back({ f + j, (f[j] & ~(0xfffu << 10)) | (total & 0xfff) << 10 });
+                found++;
+                break;
+            }
+        }
+        if (found != 1) LOG("ModelIds: %s has %d folded offsets, expected 1", function, found);
+        return found == 1;
+    }
+
+    // Init2 sets up the list heads' links: 32-bit stores of { int16 next, int16 prev } with one half -1
+    bool CollectListHeads(std::vector<Patch>& out, int delta)
+    {
+        size_t n; auto f = Function("_ZN10CStreaming5Init2Ev", &n);
+        int found = 0;
+        for (size_t i = 0; f && i < n; i++)
+        {
+            if ((f[i] & 0xff800000) != 0x12800000) continue;     // movn w, any shift
+            uint32_t hw = f[i] >> 21 & 3, half = ~(f[i] >> 5) & 0xffff;
+            if (hw > 1 || half < kStreamIdsVanilla - 4 || half >= kStreamIdsVanilla) continue;
+            out.push_back({ f + i, (f[i] & ~(0xffffu << 5)) | (~(half + delta) & 0xffff) << 5 });
+            found++;
+        }
+        if (found != 4) LOG("ModelIds: Init2 has %d list head links, expected 4", found);
+        return found == 4;
+    }
+
+    // CModelInfoAccelerator keeps a uint16 model id per DFF entry of every IMG directory in a 41100 byte array (20550
+    // ids) without a bound check; map mods have far more. Its count is a uint16, so 128 KB always holds it.
+    bool CollectAccelerator(std::vector<Patch>& out)
+    {
+        auto lsl16 = [](uint32_t old, int32_t) { return (old & 0x8000001f) | 0x52a00000 | 2u << 5; };    // mov wN, #0x20000
+        return CollectMovs(out, "_ZN21CModelInfoAccelerator5BeginEPc", 41100, 3, lsl16) &&
+               CollectMovs(out, "_ZN21CModelInfoAccelerator17AllocModelInfoIdsEv", 41100, 2, lsl16) &&
+               CollectMovs(out, "_ZN21CModelInfoAccelerator3EndEPc", 41100, 1, lsl16);
+    }
+
+    void SetupModelIds()
+    {
+        std::vector<Patch> accel;
+        if (CollectAccelerator(accel))
+            for (auto& p : accel) WriteCode(p.p, &p.insn, 1);
+        else
+            LOG("Model accelerator: code changed, left as it is");
+
+        if (modelIdsSetting == 0) return;
+        int want = modelIdsSetting < 0 ? kModelIdsCeiling : std::min(modelIdsSetting, kModelIdsCeiling);
+        // Loops the compiler unrolled step through the arrays 2 or more at a time down to exactly 0 (LoadScene: 2 per
+        // turn over all 26,316 streaming ids): a multiple of 32 keeps every count's remainder as the game's
+        int delta = (want - kModelIdsVanilla) & ~31;
+        want = kModelIdsVanilla + delta;
+        if (delta <= 0) return;
+        std::vector<Patch> code;
+        bool ok = true;
+        for (auto& s : kMovSites)
+            ok &= CollectMovs(code, s.function, s.value, s.count,
+                              [delta](uint32_t old, int32_t v) { return EncodeMov(old, v < 0 ? v - delta : v + delta); });
+        ok = ok && CollectPairs(code, "_ZN10CStreaming5Init2Ev", { 400016, 526240, 526260, 526280, 526300 }, delta * 20)
+                && CollectPairs(code, "_ZN10CModelInfo10InitialiseEv", { 160000 }, delta * 8)
+                && CollectListHeads(code, delta);
+        for (auto f : { "_ZN9CIplStore8ShutdownEv", "_ZN9CIplStore13RemoveAllIplsEv", "_ZN9CIplStore21EnsureIplsAreInMemoryERK7CVector",
+                        "_ZN9CColStore25EnsureCollisionIsInMemoryERK7CVector", "_ZN9CColStore18RemoveAllCollisionEv",
+                        "_ZN17CScriptsForBrains41HasAttractorScriptBrainWithThisNameLoadedEPKc",
+                        "_ZN14CRunningScript25ProcessCommands2200To2299Ei" })
+            ok = ok && CollectFolded(code, f, delta * 20);
+        if (!ok) { LOG("ModelIds: code changed, left at %d", kModelIdsVanilla); return; }
+
+        ArrayDef ptrs { "ModelIds", "_ZN10CModelInfo16ms_modelInfoPtrsE", 8, kModelIdsVanilla, (uint32_t)want, want };
+        ArrayDef infos { "ModelIds (streaming)", "_ZN10CStreaming16ms_aInfoForModelE", 20, kStreamIdsVanilla,
+                         (uint32_t)(kStreamIdsVanilla + delta), kStreamIdsVanilla + delta };
+        if (!Move(ptrs) || !Move(infos)) return;      // a bigger array alone is harmless
+        for (auto& p : code)
+            if (!WriteCode(p.p, &p.insn, 1)) { LOG("ModelIds: cannot write code"); abort(); }   // half done
+        modelIds = want;
+        LOG("ModelIds: %d -> %d (%zu code sites); TXD ids start at %d", kModelIdsVanilla, want, code.size(), want);
+    }
+
+    // ---- world size (WorldSize) ----
+    // The world is 120 x 120 sectors of 50 units (+-3000), CWorld::ms_aSectors, reached only through the GOT. About
+    // 70 functions turn a position into a sector inline: clamp to +-3000 (CEntity::Add/Remove), divide by 50, add 60.0,
+    // clamp to 0..119, row * 120 (as "lsl #7; sub, lsl #3"), and loop over all 14400. The sectors stay 50 units and the
+    // grid grows to a power of two N (256, 512 or 1024), which keeps each of those an instruction of the same shape:
+    // N - 1, N, N * N (as N * N >> 16, shifted 16), 2^(k+1) - 2^k, N / 2.0. The sites were taken from this build (the
+    // 60.0 ones by following the value from the division to the add); each count is checked before writing.
+    // The LOD grid (30 x 30 of 200, ms_aLodPtrLists) keeps its 30 cells, made big enough to cover the world.
+    // The collision, IPL and entry-exit quadtrees share one +-3000 rectangle in rodata, which grows too (the collision
+    // and IPL trees one level deeper); so does the RenderWare world's box (+-10000).
+    // Not covered here: paths, water, radar, zones, weather and time cycle boxes keep the old area.
+    int32_t worldSetting = 0;
+    enum WorldKind : uint8_t { kMov77, kCmp77, kStride, kMov78, kCmp78, kMovi77, kMvniF0, kMvni78, kSub3c, kSub3b, kMov3840,
+                               kF60, kF200, kF100 };
+    struct WorldSite { const char* function; WorldKind kind; uint8_t count; uint64_t mask; };
+    const WorldSite kWorldSites[] =
+    {
+#include "worldsize.inc"
+    };
+
+    // a movz whose register is not completed by a movk before it is set again
+    bool Alone(const uint32_t* f, size_t i, size_t n)
+    {
+        for (size_t j = i + 1; j < n && j <= i + 8; j++)
+        {
+            if ((f[j] & 31) != (f[i] & 31)) continue;
+            if ((f[j] & 0x7f800000) == 0x72800000) return false;      // movk
+            if ((f[j] & 0x1f800000) == 0x12800000) return true;       // movz/movn
+        }
+        return true;
+    }
+
+    uint32_t FloatBits(float v) { uint32_t b; memcpy(&b, &v, 4); return b; }
+
+    // every instruction of a function matching `kind`, as (index, index of a second instruction or SIZE_MAX)
+    std::vector<std::pair<size_t, size_t>> FindWorld(const uint32_t* f, size_t n, WorldKind kind)
+    {
+        std::vector<std::pair<size_t, size_t>> r;
+        auto movz = [&](size_t i, uint32_t hw, uint32_t imm) {
+            return (f[i] & 0x7fe00000) == (0x52800000 | hw << 21) && (f[i] >> 5 & 0xffff) == imm && Alone(f, i, n); };
+        for (size_t i = 0; i < n; i++)
+        {
+            uint32_t w = f[i], imm12 = w >> 10 & 0xfff, imm8 = (w >> 16 & 7) << 5 | (w >> 5 & 31);
+            bool cmp = (w & 0x7f80001f) == 0x7100001f, sub = (w & 0x7fc00000) == 0x51000000;
+            bool vimm = (w & 0x9ff8fc00) == 0x0f000400, mvni = vimm && (w >> 29 & 1);
+            bool hit = false;
+            switch (kind)
+            {
+                case kMov77: hit = movz(i, 0, 0x77); break;
+                case kMov78: hit = movz(i, 0, 0x78); break;
+                case kMov3840: hit = movz(i, 0, 0x3840); break;
+                case kCmp77: hit = cmp && imm12 == 0x77; break;
+                case kCmp78: hit = cmp && imm12 == 0x78; break;
+                case kSub3c: hit = sub && imm12 == 0x3c; break;
+                case kSub3b: hit = sub && imm12 == 0x3b; break;
+                case kMovi77: hit = vimm && !mvni && imm8 == 0x77; break;
+                case kMvni78: hit = mvni && imm8 == 0x78; break;
+                case kMvniF0: hit = mvni && imm8 == 0xf0; break;
+                case kF60: hit = movz(i, 1, 0x4270); break;
+                case kF200: hit = movz(i, 1, 0x4348); break;
+                case kF100: hit = movz(i, 1, 0x42c8); break;
+                case kStride:
+                {
+                    // lsl wT, wS, #7 (ubfm #25, #24; x: #57, #56), then sub wU, wT, wS, lsl #3
+                    bool lsl7 = (w & 0xfffffc00) == (0x53000000 | 25 << 16 | 24 << 10) ||
+                                (w & 0xfffffc00) == (0xd3400000 | 57 << 16 | 56 << 10);
+                    if (!lsl7) break;
+                    for (size_t j = i + 1; j < n && j <= i + 8; j++)
+                        if ((f[j] & 0x7fe0fc00) == (0x4b000000 | 3 << 10) && (f[j] >> 5 & 31) == (w & 31) && (f[j] >> 16 & 31) == (w >> 5 & 31))
+                        { r.push_back({ i, j }); break; }
+                    break;
+                }
+            }
+            if (hit) r.push_back({ i, SIZE_MAX });
+        }
+        return r;
+    }
+
+    // the "adrp xN; ... ldr qM, [xN, #off]" literal of a function holding `want`, or null
+    float* FindQuadLiteral(const char* function, const float (&want)[4])
+    {
+        size_t n; auto f = Function(function, &n);
+        for (size_t i = 0; f && i < n; i++)
+        {
+            if ((f[i] & 0xffc00000) != 0x3dc00000) continue;        // ldr q, [x, #imm*16]
+            uint32_t rn = f[i] >> 5 & 31;
+            for (size_t j = i; j-- > 0 && j + 12 > i;)
+            {
+                if ((f[j] & 0x9f00001f) != (0x90000000 | rn)) continue;
+                int64_t pages = (int64_t)((((f[j] >> 5) & 0x7ffff) << 2) | ((f[j] >> 29) & 3)) << 43 >> 43;
+                auto p = (float*)(((uintptr_t)(f + j) & ~(uintptr_t)0xfff) + (pages << 12) + (f[i] >> 10 & 0xfff) * 16);
+                if (!memcmp(p, want, 16)) return p;
+                break;
+            }
+        }
+        return nullptr;
+    }
+
+    // "mov wN, #lo ... movk wN, #hi, lsl #16" building `from` (exactly once), made to build `to`
+    bool CollectPair(std::vector<Patch>& out, const char* function, uint32_t from, uint32_t to, int expect = 1)
+    {
+        size_t n; auto f = Function(function, &n);
+        int found = 0;
+        for (size_t i = 0; f && i < n; i++)
+        {
+            if ((f[i] & 0x7fe00000) != 0x52800000 || (f[i] >> 5 & 0xffff) != (from & 0xffff)) continue;
+            for (size_t j = i + 1; j < n && j <= i + 16; j++)
+            {
+                if (!IsMovk(f[j], f[i] & 31, 1)) continue;
+                if ((f[j] >> 5 & 0xffff) == from >> 16)
+                {
+                    out.push_back({ f + i, (f[i] & ~(0xffffu << 5)) | (to & 0xffff) << 5 });
+                    out.push_back({ f + j, (f[j] & ~(0xffffu << 5)) | (to >> 16) << 5 });
+                    found++;
+                }
+                break;
+            }
+        }
+        if (found != expect) LOG("%s builds %08x %d times, expected %d", function, from, found, expect);
+        return found == expect;
+    }
+
+    void SetupWorld()
+    {
+        if (worldSetting == 0) return;
+        int k = worldSetting < 0 || worldSetting > 25600 ? 10 : worldSetting > 12800 ? 9 : 8;    // sectors per side 2^k
+        uint32_t N = 1u << k;
+        float half = N * 25.0f;                                     // +-world edge, 50 units a sector
+        // LOD cells: 30 of them covering the world, a float the single "mov w, #imm, lsl #16" can hold, as is its half
+        float lod = std::ceil(2 * half / 30);
+        while ((FloatBits(lod) & 0xffff) || (FloatBits(lod / 2) & 0xffff)) lod = std::nextafter(lod, INFINITY);
+
+        std::vector<Patch> code;
+        bool ok = true;
+        for (auto& s : kWorldSites)
+        {
+            size_t n; auto f = Function(s.function, &n);
+            auto hits = f ? FindWorld(f, n, s.kind) : std::vector<std::pair<size_t, size_t>>{};
+            if (hits.size() != s.count) { LOG("WorldSize: %s kind %d found %zu, expected %u", s.function, s.kind, hits.size(), s.count); ok = false; continue; }
+            for (size_t h = 0; h < hits.size(); h++)
+            {
+                if (s.mask && !(s.mask >> h & 1)) continue;
+                uint32_t* p = f + hits[h].first;
+                uint32_t w = *p, imm16 = 0xffffu << 5, imm12 = 0xfffu << 10;
+                auto vimm = [&](uint32_t cmode, uint32_t v) { return (w & ~(7u << 16 | 0xfu << 12 | 31u << 5)) | (v >> 5) << 16 | cmode << 12 | (v & 31) << 5; };
+                switch (s.kind)
+                {
+                    case kMov77: code.push_back({ p, (w & ~imm16) | (N - 1) << 5 }); break;
+                    case kMov78: code.push_back({ p, (w & ~imm16) | N << 5 }); break;
+                    case kMov3840: code.push_back({ p, (w & 0x8000001f) | 0x52a00000 | (N * N >> 16) << 5 }); break;
+                    case kCmp77: code.push_back({ p, (w & ~imm12) | (N - 1) << 10 }); break;
+                    case kCmp78: code.push_back({ p, (w & ~imm12) | N << 10 }); break;
+                    case kSub3c: code.push_back({ p, (w & ~imm12) | (N / 2) << 10 }); break;
+                    case kSub3b: code.push_back({ p, (w & ~imm12) | (N / 2 - 1) << 10 }); break;
+                    case kMovi77: code.push_back({ p, vimm(0xc, N / 256 - 1) }); break;      // MSL #8: (v << 8) | 0xff
+                    case kMvni78: code.push_back({ p, vimm(0x2, N >> 8) }); break;           // LSL #8: ~(v << 8)
+                    case kMvniF0: code.push_back({ p, vimm(0x2, 2 * N >> 8) }); break;
+                    case kF60: code.push_back({ p, (w & ~imm16) | (FloatBits(N / 2.0f) >> 16) << 5 }); break;
+                    case kF200: code.push_back({ p, (w & ~imm16) | (FloatBits(lod) >> 16) << 5 }); break;
+                    case kF100: code.push_back({ p, (w & ~imm16) | (FloatBits(lod / 2) >> 16) << 5 }); break;
+                    case kStride:
+                    {
+                        uint32_t* q = f + hits[h].second;
+                        bool x = w >> 31;
+                        uint32_t bits = x ? 64 : 32, s1 = k + 1;
+                        code.push_back({ p, (w & 0xffc003ff) | ((bits - s1) % bits) << 16 | (bits - 1 - s1) << 10 });
+                        code.push_back({ q, (*q & ~(0x3fu << 10)) | (uint32_t)k << 10 });
+                        break;
+                    }
+                }
+            }
+        }
+        for (auto f : { "_ZN7CEntity3AddERK5CRect", "_ZN7CEntity6RemoveEv" })
+            ok = ok && CollectPair(code, f, FloatBits(-3000), FloatBits(-half)) && CollectPair(code, f, FloatBits(3000), FloatBits(half))
+                    && CollectPair(code, f, FloatBits(2999), FloatBits(half - 1));
+        ok = ok && CollectPair(code, "_ZN5CGame20InitialiseRenderWareEv", FloatBits(-10000), FloatBits(-half));
+        const float rect[4] = { -3000, 3000, 3000, -3000 }, box[4] = { 10000, 10000, 10000, -10000 };
+        float* quad = FindQuadLiteral("_ZN9CColStore10InitialiseEv", rect);
+        float* rw = FindQuadLiteral("_ZN5CGame20InitialiseRenderWareEv", box);
+        if (!quad || !rw || FindQuadLiteral("_ZN9CIplStore10InitialiseEv", rect) != quad) ok = false;
+        for (auto f : { "_ZN9CColStore10InitialiseEv", "_ZN9CIplStore10InitialiseEv" })
+        {
+            size_t n; auto p = Function(f, &n);
+            int found = 0;
+            for (size_t i = 0; p && i < n; i++)
+                if (p[i] == 0x52800062) { code.push_back({ p + i, 0x52800062u + (uint32_t)(k - 6) * 0x20 }); found++; }   // mov w2, #3: depth 3 + (k - 6)
+            if (found != 1) { LOG("WorldSize: %s quadtree depth not found", f); ok = false; }
+        }
+        if (!ok) { LOG("WorldSize: code changed, left at 6000"); return; }
+
+        ArrayDef sectors { "WorldSize", "_ZN6CWorld11ms_aSectorsE", 16, 120 * 120, N * N, (int32_t)(N * N) };
+        if (!Move(sectors)) return;
+        for (auto& p : code)
+            if (!WriteCode(p.p, &p.insn, 1)) { LOG("WorldSize: cannot write code"); abort(); }
+        const float bigRect[4] = { -half, half, half, -half }, bigBox[4] = { half, half, 10000, -half };
+        if (!WriteCode((uint32_t*)quad, (const uint32_t*)bigRect, 4) || !WriteCode((uint32_t*)rw, (const uint32_t*)bigBox, 4))
+        { LOG("WorldSize: cannot write code"); abort(); }
+        LOG("WorldSize: 6000 -> %.0f (%u x %u sectors of 50, LOD cells of %.0f; %zu code sites)", 2 * half, N, N, lod, code.size());
+    }
+
+    // ---- paths (Paths) ----
+    // Loads fastman92's FLA4 path format (Project Eagle's paths.img: nodes0..4095.dat, 64 x 64 areas of 750 from
+    // -24000; path nodes of 44 bytes, the game's 28 + int32 x, y, z + 4; car path nodes of 24, the game's 14 + 2 +
+    // int32 x, y; car path links of 4, id and area) into the game's own structures, which can't hold it as they are:
+    //  - coordinates are int16 eighths (+-4096). x and y become whole units (+-32767) in every decode and encode,
+    //    listed in src/paths.inc (each fixed-point convert followed back to the field it reads); heights stay eighths.
+    //  - ThePaths has arrays for 64 areas (+8 interiors) at fixed offsets. The areas stay 8 x 8 but as large as the
+    //    data needs, a multiple of 750 so each FLA area falls in one (3750 for Project Eagle), by changing CPathFind's
+    //    region constants (3000, 750). All areas stay loaded (about 20 MB for Project Eagle); the game's path area
+    //    streaming does nothing.
+    //  - a node's links start at a signed 16-bit index: an area with more than 32767 links gets its link arrays
+    //    pointed at their middle and the indices stored 32768 lower.
+    //  - car path (navi) addresses are 16 bits, 6 of area and 10 of node, so 1024 an area and 65536 in all (Project
+    //    Eagle has 151,470, up to 1,781 an area). The 64 areas' car path arrays become 64 chunks of 1024 of one table.
+    //    The FLA areas within 3 of the player's have chunks, and the link entries naming their car path nodes are
+    //    written as they come and go (others name an empty entry). The code uses an address's area part only to index
+    //    that table and to check that the area has nodes, which all have.
+    // Road blocks (roadblox.dat names vanilla nodes) are switched off.
+    char pathsSetting[64] = "";
+    enum PathKind : uint8_t { kDecode, kEncode, k3000, kM3000, k750 };
+    struct PathSite { const char* function; PathKind kind; uint8_t count; uint64_t mask; };
+    const PathSite kPathSites[] =
+    {
+#include "paths.inc"
+    };
+
+    namespace Paths
+    {
+        constexpr int kFlaCell = 750, kFlaCells = 64, kFlaOrigin = -24000, kNode = 40, kNavi = 14, kDynamic = 192;
+        constexpr int kRadius = 3, kKeep = 4;                  // FLA areas around the player with car path nodes
+        constexpr uint16_t kEmpty = 0xffff;                    // chunk 63's last entry, never used
+        // ThePaths fields, checked against CPathFind::LoadPathFindData
+        constexpr int kNodes = 0x1008, kNavis = 0x1248, kLinks = 0x1488, kLengths = 0x16c8, kInters = 0x1908,
+                      kNaviLinks = 0x1b48, kNumNodes = 0x1fc8, kNumVeh = 0x20e8, kNumPed = 0x2208, kNumNavi = 0x2328,
+                      kNumLinks = 0x2448, kDyn1 = 0x2568, kDyn2 = 0x3568;
+        struct CVector { float x, y, z; };
+        struct Area { uint8_t* nodes; uint32_t* links; uint8_t *lengths, *inters; uint16_t* naviLinks; int total, veh, links_, bias; };
+        struct NaviRef { uint16_t* slot; uint16_t local; };
+        Area areas[64];
+        // allocated in Build: a global with a constructor would run after OpenLAInit, which reads the settings tables
+        std::vector<uint8_t>* cellNavi;                        // converted car path nodes, kNavi bytes each
+        std::vector<NaviRef>* cellRefs;                        // link entries naming them
+        int8_t cellChunk[kFlaCells * kFlaCells][2];
+        int chunkCell[64], chunkUsed[64];
+        uint8_t* pool;
+        uint8_t* thePaths;
+        bool full;
+        int regionSize, regionOrigin;
+        int lastCx = INT32_MIN, lastCy;
+        void** playerPed;
+        CVector (*findPlayerCoors)(int);
+
+        void EmptyEntry(uint8_t* p) { memset(p, 0, kNavi); int16_t far = -32768; memcpy(p, &far, 2); memcpy(p + 2, &far, 2); }
+
+        int16_t Unit(int32_t eighths) { return (int16_t)std::max(-32768, std::min(32767, (int)lround(eighths / 8.0))); }
+
+        bool Build(const char* file)
+        {
+            FILE* f = fopen(file, "rb");
+            if (!f) { LOG("Paths: cannot open %s", file); return false; }
+            fseek(f, 0, SEEK_END);
+            std::vector<uint8_t> img(ftell(f));
+            fseek(f, 0, SEEK_SET);
+            bool read = fread(img.data(), 1, img.size(), f) == img.size();
+            fclose(f);
+            auto u32 = [&](size_t o) { uint32_t v; memcpy(&v, &img[o], 4); return v; };
+            auto u16 = [&](size_t o) { uint16_t v; memcpy(&v, &img[o], 2); return v; };
+            if (!read || img.size() < 8 || memcmp(img.data(), "VER2", 4) || 8 + 32ull * u32(4) > img.size())
+            { LOG("Paths: %s is not a version 2 IMG", file); return false; }
+
+            constexpr int kCount = kFlaCells * kFlaCells;
+            cellNavi = new std::vector<uint8_t>[kCount];
+            cellRefs = new std::vector<NaviRef>[kCount];
+            struct Cell { size_t at; int n, v, nv, l; size_t navi, links, naviLinks, lengths, inters; };
+            std::vector<Cell> cell(kCount, Cell{});
+            for (uint32_t i = 0, n = u32(4); i < n; i++)
+            {
+                size_t e = 8 + 32ull * i;
+                char name[25] = {};
+                memcpy(name, &img[e + 8], 24);
+                int a, len;
+                if (sscanf(name, "%*[nN]%*[oO]%*[dD]%*[eE]%*[sS]%d.%*[dD]%*[aA]%*[tT]%n", &a, &len) < 1 || a < 0 || a >= kCount) continue;
+                size_t at = u32(e) * 2048ull, size = (u16(e + 4) ? u16(e + 4) : u16(e + 6)) * 2048ull;
+                if (at + 28 > img.size() || at + size > img.size() || u32(at) != 0xffffffff || memcmp(&img[at + 4], "FLA4", 4))
+                { LOG("Paths: %s is not FLA4", name); return false; }
+                Cell& c = cell[a];
+                c = { at, (int)u32(at + 8), (int)u32(at + 12), (int)u32(at + 20), (int)u32(at + 24) };
+                c.navi = at + 28 + 44ull * c.n;
+                c.links = c.navi + 24ull * c.nv;
+                c.naviLinks = c.links + 4ull * c.l + 4 * kDynamic;
+                c.lengths = c.naviLinks + 4ull * c.l;
+                c.inters = c.lengths + c.l + kDynamic;
+                if (c.v > c.n || c.inters + c.l > at + size || c.nv > 2048) { LOG("Paths: %s is damaged", name); return false; }
+            }
+
+            // the 8 x 8 areas: k FLA areas a side, from FLA area j, on both axes (the code shares one constant)
+            int lo = kFlaCells, hi = -1;
+            for (int a = 0; a < kCount; a++)
+                if (cell[a].n) lo = std::min({ lo, a % kFlaCells, a / kFlaCells }), hi = std::max({ hi, a % kFlaCells, a / kFlaCells });
+            if (hi < 0) { LOG("Paths: no nodes in %s", file); return false; }
+            int k = (hi - lo + 8) / 8, j = lo;
+            auto areaOf = [&](int a) { return (a % kFlaCells - j) / k + 8 * ((a / kFlaCells - j) / k); };
+            std::vector<int> base(kCount);                     // a FLA area's first vehicle node; its ped nodes follow the area's vehicle nodes
+            std::vector<int> pedBase(kCount);
+            for (int A = 0; A < 64; A++)
+            {
+                int veh = 0, all = 0, links = 0;
+                for (int a = 0; a < kCount; a++) if (cell[a].n && areaOf(a) == A) base[a] = veh, veh += cell[a].v, links += cell[a].l;
+                all = veh;
+                for (int a = 0; a < kCount; a++) if (cell[a].n && areaOf(a) == A) pedBase[a] = all, all += cell[a].n - cell[a].v;
+                if (all > 32767 || links + kDynamic > 65536) { LOG("Paths: area %d has %d nodes and %d links, too many", A, all, links); return false; }
+                areas[A] = { (uint8_t*)calloc(std::max(all, 1), kNode), nullptr, nullptr, nullptr, nullptr, all, veh, links,
+                             links + kDynamic > 32768 ? 32768 : 0 };
+                Area& r = areas[A];
+                r.links = (uint32_t*)malloc(4 * (links + kDynamic));
+                std::fill(r.links, r.links + links + kDynamic, 0x0000ffffu);
+                r.lengths = (uint8_t*)calloc(links + kDynamic, 1);
+                r.inters = (uint8_t*)calloc(links + kDynamic, 1);
+                r.naviLinks = (uint16_t*)malloc(2 * (links + kDynamic));
+                std::fill(r.naviLinks, r.naviLinks + links + kDynamic, kEmpty);
+            }
+            auto map = [&](uint32_t address, uint32_t& out) {          // FLA (area, node) to ours
+                uint32_t a = address & 0xffff, n = address >> 16;
+                if (a >= (uint32_t)kCount || n >= (uint32_t)cell[a].n) return false;
+                out = areaOf(a) | (uint32_t)((int)n < cell[a].v ? base[a] + n : pedBase[a] + n - cell[a].v) << 16;
+                return true;
+            };
+
+            int bad = 0;
+            std::vector<int> cursor(64);
+            for (int a = 0; a < kCount; a++)
+            {
+                const Cell& c = cell[a];
+                Area& r = areas[c.n ? areaOf(a) : 0];
+                for (int n = 0; n < c.n; n++)
+                {
+                    const uint8_t* src = &img[c.at + 28 + 44ull * n];
+                    uint32_t self; map(a | (uint32_t)n << 16, self);
+                    uint8_t* dst = r.nodes + kNode * (self >> 16);
+                    int32_t x, y, z; uint32_t flags; int16_t first;
+                    memcpy(&x, src + 28, 4); memcpy(&y, src + 32, 4); memcpy(&z, src + 36, 4); memcpy(&flags, src + 24, 4);
+                    memcpy(&first, src + 16, 2);
+                    int16_t v[3] = { Unit(x), Unit(y), (int16_t)std::max(-32768, std::min(32767, z)) };
+                    int at = cursor[self & 0xffff], count = flags & 0xf;
+                    int16_t stored = (int16_t)(at - r.bias);
+                    uint16_t area = self & 0xffff, id = self >> 16;
+                    memcpy(dst + 0x10, v, 6);
+                    memcpy(dst + 0x16, src + 14, 2);
+                    memcpy(dst + 0x18, &stored, 2);
+                    memcpy(dst + 0x1a, &area, 2);
+                    memcpy(dst + 0x1c, &id, 2);
+                    dst[0x1e] = src[22];
+                    dst[0x1f] = src[23];
+                    flags = (flags & ~0x100u) | ((flags << 3) & 0x100);   // as CPathFind::LoadPathFindData does
+                    memcpy(dst + 0x20, &flags, 4);
+                    for (int l = first; l < first + count; l++, at++)
+                    {
+                        if (l < 0 || l >= c.l) { bad++; continue; }
+                        uint32_t to = 0x0000ffff;
+                        if (!map(u32(c.links + 4ull * l), to)) bad++;
+                        r.links[at] = to;
+                        r.lengths[at] = img[c.lengths + l];
+                        r.inters[at] = img[c.inters + l];
+                        uint32_t nl = u32(c.naviLinks + 4ull * l), na = nl >> 16, ni = nl & 0xffff;
+                        if (na < (uint32_t)kCount && ni < (uint32_t)cell[na].nv) cellRefs[na].push_back({ &r.naviLinks[at], (uint16_t)ni });
+                    }
+                    cursor[self & 0xffff] = at;
+                }
+                for (int i = 0; i < c.nv; i++)
+                {
+                    const uint8_t* src = &img[c.navi + 24ull * i];
+                    uint8_t out[kNavi];
+                    memcpy(out, src, kNavi);
+                    int32_t x, y; memcpy(&x, src + 16, 4); memcpy(&y, src + 20, 4);
+                    int16_t v[2] = { Unit(x), Unit(y) };
+                    memcpy(out, v, 4);
+                    uint32_t node; memcpy(&node, src + 4, 4);
+                    if (map(node, node)) memcpy(out + 4, &node, 4); else bad++;
+                    cellNavi[a].insert(cellNavi[a].end(), out, out + kNavi);
+                }
+            }
+            pool = (uint8_t*)malloc(64 * 1024 * kNavi);
+            for (int i = 0; i < 64 * 1024; i++) EmptyEntry(pool + i * kNavi);
+            memset(cellChunk, -1, sizeof cellChunk);
+            std::fill(chunkCell, chunkCell + 64, -1);
+            int nodes = 0, links = 0, navi = 0;
+            for (auto& r : areas) nodes += r.total, links += r.links_;
+            for (int a = 0; a < kCount; a++) navi += cellNavi[a].size() / kNavi;
+            LOG("Paths: %s, %d nodes, %d links, %d car path nodes; areas of %d from %d (%d bad references)",
+                file, nodes, links, navi, kFlaCell * k, kFlaOrigin + kFlaCell * j, bad);
+            regionSize = kFlaCell * k; regionOrigin = kFlaOrigin + kFlaCell * j;
+            return true;
+        }
+
+        template<class T> T& At(int offset, int i) { return *(T*)(thePaths + offset + sizeof(T) * i); }
+
+        void Fill()
+        {
+            for (int A = 0; A < 64; A++)
+            {
+                Area& r = areas[A];
+                At<void*>(kNodes, A) = r.nodes;
+                At<void*>(kLinks, A) = r.links + r.bias;
+                At<void*>(kLengths, A) = r.lengths + r.bias;
+                At<void*>(kInters, A) = r.inters + r.bias;
+                At<void*>(kNaviLinks, A) = r.naviLinks + r.bias;
+                At<void*>(kNavis, A) = pool + A * 1024 * kNavi;
+                At<int32_t>(kNumNodes, A) = r.total;
+                At<int32_t>(kNumVeh, A) = r.veh;
+                At<int32_t>(kNumPed, A) = r.total - r.veh;
+                At<int32_t>(kNumLinks, A) = r.links_ - r.bias;
+                At<int32_t>(kNumNavi, A) = chunkUsed[A];
+                memset(thePaths + kDyn1 + 64 * A, 0xff, 64);
+                memset(thePaths + kDyn2 + 64 * A, 0xff, 64);
+            }
+        }
+
+        void Deactivate(int c)
+        {
+            for (auto& ref : cellRefs[c]) *ref.slot = kEmpty;
+            for (int h = 0; h < 2; h++)
+                if (int k = cellChunk[c][h]; k >= 0)
+                {
+                    for (int i = 0; i < 1024; i++) EmptyEntry(pool + ((k << 10) + i) * kNavi);
+                    chunkCell[k] = -1; chunkUsed[k] = 0;
+                    if (thePaths) At<int32_t>(kNumNavi, k) = 0;
+                    cellChunk[c][h] = -1;
+                }
+        }
+
+        bool Activate(int c)
+        {
+            int n = cellNavi[c].size() / kNavi, need = (n + 1023) / 1024, got = 0;
+            int8_t pick[2] = { -1, -1 };
+            for (int k = 0; k < 63 && got < need; k++) if (chunkCell[k] < 0) pick[got++] = k;
+            if (got < need) return false;
+            for (int h = 0; h < need; h++) cellChunk[c][h] = pick[h], chunkCell[(int)pick[h]] = c;
+            for (int i = 0; i < n; i++)
+            {
+                int k = cellChunk[c][i >> 10], s = i & 1023;
+                memcpy(pool + ((k << 10) + s) * kNavi, &cellNavi[c][i * kNavi], kNavi);
+                chunkUsed[k] = std::max(chunkUsed[k], s + 1);
+            }
+            for (int h = 0; h < need; h++) if (thePaths) At<int32_t>(kNumNavi, cellChunk[c][h]) = chunkUsed[(int)cellChunk[c][h]];
+            for (auto& ref : cellRefs[c]) *ref.slot = (uint16_t)(cellChunk[c][ref.local >> 10] << 10 | (ref.local & 1023));
+            return true;
+        }
+
+        void Update(float x, float y)
+        {
+            int cx = (int)std::floor((x - kFlaOrigin) / kFlaCell), cy = (int)std::floor((y - kFlaOrigin) / kFlaCell);
+            if (cx == lastCx && cy == lastCy) return;
+            lastCx = cx; lastCy = cy;
+            auto dist = [&](int c) { return std::max(std::abs(c % kFlaCells - cx), std::abs(c / kFlaCells - cy)); };
+            for (int k = 0; k < 63; k++)
+                if (chunkCell[k] >= 0 && dist(chunkCell[k]) > kKeep) Deactivate(chunkCell[k]);
+            for (int r = 0; r <= kRadius; r++)
+                for (int dy = -r; dy <= r; dy++)
+                    for (int dx = -r; dx <= r; dx++)
+                    {
+                        if (std::max(std::abs(dx), std::abs(dy)) != r) continue;
+                        int ax = cx + dx, ay = cy + dy, c = ax + ay * kFlaCells;
+                        if (ax < 0 || ay < 0 || ax >= kFlaCells || ay >= kFlaCells || cellNavi[c].empty() || cellChunk[c][0] >= 0) continue;
+                        while (!Activate(c))
+                        {
+                            int far = -1;           // make room: the farthest kept area beyond the radius
+                            for (int k = 0; k < 63; k++)
+                                if (chunkCell[k] >= 0 && dist(chunkCell[k]) > kRadius && (far < 0 || dist(chunkCell[k]) > dist(far))) far = chunkCell[k];
+                            if (far < 0) { if (!full) LOG("Paths: car path table full"); full = true; return; }
+                            Deactivate(far);
+                        }
+                    }
+        }
+
+        void (*Init_orig)(void*);
+        void Init(void* self) { Init_orig(self); thePaths = (uint8_t*)self; Fill(); }
+        void (*LoadStream_orig)(void*, void*, int);
+        void LoadStream(void* self, void* stream, int area) { if (area >= 64) LoadStream_orig(self, stream, area); }
+        void (*LoadArea_orig)(void*, int);
+        void LoadArea(void* self, int area) { if (area >= 64) LoadArea_orig(self, area); }
+        void (*Unload_orig)(void*, int);
+        void Unload(void* self, int area) { if (area >= 64) Unload_orig(self, area); }
+        void (*Streaming_orig)(void*, bool);
+        void Streaming(void* self, bool force)
+        {
+            Streaming_orig(self, force);
+            if (playerPed && *playerPed) { CVector p = findPlayerCoors(-1); Update(p.x, p.y); }
+        }
+        void (*Scene_orig)(void*, CVector);
+        void Scene(void* self, CVector at) { Scene_orig(self, at); Update(at.x, at.y); }
+        void (*RoadBlocks_orig)();
+        int32_t* numRoadBlocks;
+        void RoadBlocks() { RoadBlocks_orig(); if (numRoadBlocks) *numRoadBlocks = 0; }
+    }
+
+    void SetupPaths()
+    {
+        if (!*pathsSetting) return;
+        const char* dir = getenv("ML_PLUGIN_DIR");
+        if (!dir) { LOG("Paths: ML_PLUGIN_DIR not set"); return; }
+        std::string game = dir;                                 // <game>/modloader/LimitAdjuster
+        for (int i = 0; i < 2; i++) game.resize(game.rfind('/'));
+        // the fields this code writes, as CPathFind::LoadPathFindData uses them
+        size_t n; auto f = Function("_ZN9CPathFind16LoadPathFindDataEP8RwStreami", &n);
+        auto has = [&](auto test) { for (size_t i = 0; f && i < n; i++) if (test(f[i])) return true; return false; };
+        bool fields = f;
+        for (int o : { Paths::kNodes, Paths::kNumNodes, Paths::kNumVeh, Paths::kNumPed, Paths::kNumNavi, Paths::kNumLinks, Paths::kDyn1, Paths::kDyn2 })
+            fields = fields && has([o](uint32_t w) { return (w & 0x7fe00000) == 0x52800000 && (int)(w >> 5 & 0xffff) == o; });
+        for (int o : { Paths::kNavis, Paths::kLinks, Paths::kLengths, Paths::kInters, Paths::kNaviLinks })
+            fields = fields && has([o](uint32_t w) { return (w & 0xffc00000) == 0xf9000000 && (int)((w >> 10 & 0xfff) * 8) == o; });
+        if (!fields) { LOG("Paths: CPathFind changed; paths left as they are"); return; }
+        Paths::playerPed = (void**)xdl_sym(g_game, "_ZN6CWorld7PlayersE", nullptr);
+        Paths::findPlayerCoors = (Paths::CVector (*)(int))xdl_sym(g_game, "_Z15FindPlayerCoorsi", nullptr);
+        Paths::numRoadBlocks = (int32_t*)xdl_sym(g_game, "_ZN11CRoadBlocks13NumRoadBlocksE", nullptr);
+        if (!Paths::playerPed || !Paths::findPlayerCoors) { LOG("Paths: player lookup not found"); return; }
+
+        // the code first: all of it must be found before the data is read
+        std::vector<Patch> code;
+        bool ok = true;
+        std::vector<std::pair<const char*, PathKind>> pairs;
+        for (auto& s : kPathSites)
+        {
+            if (s.kind == k3000 || s.kind == kM3000 || s.kind == k750) { pairs.push_back({ s.function, s.kind }); continue; }
+            size_t n; auto f = Function(s.function, &n);
+            uint32_t want = s.kind == kDecode ? 0x1e02f400 : 0x1e18f400;      // scvtf s, w, #3 / fcvtzs w, s, #3
+            std::vector<uint32_t*> hits;
+            for (size_t i = 0; f && i < n; i++) if ((f[i] & 0xfffffc00) == want) hits.push_back(f + i);
+            if (hits.size() != s.count) { LOG("Paths: %s has %zu converts, expected %u", s.function, hits.size(), s.count); ok = false; continue; }
+            for (size_t h = 0; h < hits.size(); h++)
+                if (s.mask >> h & 1) code.push_back({ hits[h], (*hits[h] & ~(0x3fu << 10)) | 1u << 21 });   // the integer form
+        }
+        if (!ok) { LOG("Paths: code changed; paths left as they are"); return; }
+        if (!Paths::Build((game + "/" + pathsSetting).c_str())) return;
+        float size = Paths::regionSize, origin = Paths::regionOrigin;
+        for (auto& s : kPathSites)
+        {
+            if (s.kind == k3000) ok = ok && CollectPair(code, s.function, FloatBits(3000), FloatBits(-origin), s.count);
+            if (s.kind == kM3000) ok = ok && CollectPair(code, s.function, FloatBits(-3000), FloatBits(origin), s.count);
+            if (s.kind == k750) ok = ok && CollectPair(code, s.function, FloatBits(750), FloatBits(size), s.count);
+        }
+        if (!ok) { LOG("Paths: code changed; paths left as they are"); return; }
+        for (auto& p : code)
+            if (!WriteCode(p.p, &p.insn, 1)) { LOG("Paths: cannot write code"); abort(); }
+        Hook("_ZN9CPathFind4InitEv", Paths::Init, &Paths::Init_orig);
+        Hook("_ZN9CPathFind16LoadPathFindDataEP8RwStreami", Paths::LoadStream, &Paths::LoadStream_orig);
+        Hook("_ZN9CPathFind16LoadPathFindDataEi", Paths::LoadArea, &Paths::LoadArea_orig);
+        Hook("_ZN9CPathFind18UnLoadPathFindDataEi", Paths::Unload, &Paths::Unload_orig);
+        Hook("_ZN9CPathFind15UpdateStreamingEb", Paths::Streaming, &Paths::Streaming_orig);
+        Hook("_ZN9CPathFind21LoadSceneForPathNodesE7CVector", Paths::Scene, &Paths::Scene_orig);
+        Hook("_ZN11CRoadBlocks4InitEv", Paths::RoadBlocks, &Paths::RoadBlocks_orig);
+        LOG("Paths: %zu code sites", code.size());
+    }
+
     // ---- texture streaming (TextureStreamRate, TextureStreamTexels) ----
     // Textures load as small mips first; TextureDatabaseRuntime::UpdateStreaming swaps in the full ones at 512000
     // texels per second of frame time and keeps at most 47M full texels, dropping the oldest above that. HD texture
@@ -829,7 +1651,8 @@ namespace
     // a little at a time before the memory fills up, instead of all at once when it does.
     namespace Streaming
     {
-        const int kModels = 20000, kAnimFirst = 25575, kAnims = 180;
+        const int kModels = kModelIdsCeiling, kAnims = 180;    // arrays sized for any ModelIds; modelIds is the count
+        int AnimFirst() { return 25575 + modelIds - kModelIdsVanilla; }
         const size_t kInfoSize = 20;                // CStreamingInfo: next (int16 index) +0, flags +6, size +0xc, state +0x10
         const size_t kInfoNext = 0, kInfoFlags = 6, kInfoSectors = 0xc, kInfoState = 0x10;
         const int kGameRequired = 2, kMissionRequired = 4, kKeepInMemory = 8, kPriority = 0x10, kLoadingScene = 0x20;
@@ -885,12 +1708,12 @@ namespace
                 for (auto node = (void**)lodLists[l]; node; node = (void**)node[1])
                 {
                     int16_t id; memcpy(&id, (uint8_t*)node[0] + kEntityModel, 2);
-                    if (id >= 0 && id < kModels && !seen[id]) { seen[id] = 1; ids[n++] = id; }
+                    if (id >= 0 && id < modelIds && !seen[id]) { seen[id] = 1; ids[n++] = id; }
                 }
             if (preloadLods) Preload(ids, n, "LODs", (uint32_t)std::max(1, preloadLodMaxKB / 2));   // IMG sectors are 2 KB
             if (preloadAnims)
             {
-                for (int i = 0; i < kAnims; i++) ids[i] = kAnimFirst + i;
+                for (int i = 0; i < kAnims; i++) ids[i] = AnimFirst() + i;
                 Preload(ids, kAnims, "Animations", UINT32_MAX);
             }
         }
@@ -915,7 +1738,7 @@ namespace
                 int16_t next; memcpy(&next, p + kInfoNext, 2);
                 uint8_t* following = next < 0 ? nullptr : *infoBase + (size_t)next * kInfoSize;
                 int id = (int)((p - infos) / (ptrdiff_t)kInfoSize);
-                if (id >= 0 && id < kModels && p != *startLoaded && IsScenery(id) && !(p[kInfoFlags] & keep))
+                if (id >= 0 && id < modelIds && p != *startLoaded && IsScenery(id) && !(p[kInfoFlags] & keep))
                 {
                     uint16_t refs; memcpy(&refs, (uint8_t*)modelInfos[id] + kMiRefs, 2);
                     if (refs) unusedSince[id] = 0;
@@ -1055,6 +1878,17 @@ namespace
         "ClumpModels = unlimited\n"
         "VehicleModels = unlimited\n"
         "PedModels = unlimited\n"
+        "; Model ids (IDE ids, 0 .. this - 1). The game's 20000 when 0; up to 26432 (unlimited), in steps of 32. Raising it moves the\n"
+        "; TXD and later streaming ids up by as much, for this game only: saves and other mods keep working, but a mod\n"
+        "; that assumes model ids end at 20000 won't see the new ones.\n"
+        "ModelIds = 0\n"
+        "; World size in units (the game's 6000, +-3000, when 0): 12800, 25600 or 51200 (unlimited). For maps past\n"
+        "; the original one; costs N x N x 16 bytes for the sectors (16 MB at 51200). Paths, water, radar and zones\n"
+        "; keep the old area.\n"
+        "WorldSize = 0\n"
+        "; Path nodes in fastman92's FLA4 format (for example Project Eagle's paths.img), relative to the game folder;\n"
+        "; replaces the game's paths, for maps past the original. Off when empty.\n"
+        "Paths =\n"
         "; IPL files with instances (gta.dat's and those map mods add); the game holds 40. Up to 4096.\n"
         "EntityIpl = unlimited\n"
         "; IMG archives (gta.dat's IMG lines and those Mod Loader adds); the game holds 8. Up to 127, each under 2 GB.\n"
@@ -1113,6 +1947,11 @@ namespace
                 rwObjectsSetting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
             if (!strcasecmp(key, "EntityIpl"))
                 iplSetting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
+            if (!strcasecmp(key, "Paths")) snprintf(pathsSetting, sizeof pathsSetting, "%s", val);
+            if (!strcasecmp(key, "WorldSize"))
+                worldSetting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
+            if (!strcasecmp(key, "ModelIds"))
+                modelIdsSetting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
             if (!strcasecmp(key, "ImgArchives"))
                 imgSetting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
             for (auto& def : stores)
@@ -1134,7 +1973,24 @@ __attribute__((constructor)) static void OpenLAInit()
     if (!(g_game = xdl_open(kGame, XDL_DEFAULT))) { LOG("%s not loaded", kGame); return; }
     if (!BuildIdMatches()) { LOG("not GTA San Andreas 2.11 arm64; nothing changed"); return; }
     LoadConfig();
+    // before any hook, and before anything looks up the model tables, which may move
+    bool relocations = ReadRelocations();
+    if (relocations) { SetupModelIds(); SetupWorld(); }
+    SetupPaths();
     Hook(kPools, Pools, &Pools_orig);
+    if ((GetFirstAtomic = (void* (*)(void*))xdl_sym(g_game, "_Z14GetFirstAtomicP7RpClump", nullptr)))
+        Hook("_Z8sortLODsPKvS0_", SortLods, &sortLODs_orig);
+    iplPool = (CPool**)xdl_sym(g_game, "_ZN9CIplStore8ms_pPoolE", nullptr);
+    buildingPool = (CPool**)xdl_sym(g_game, "_ZN6CPools16ms_pBuildingPoolE", nullptr);
+    dummyPool = (CPool**)xdl_sym(g_game, "_ZN6CPools13ms_pDummyPoolE", nullptr);
+    objectPool = (CPool**)xdl_sym(g_game, "_ZN6CPools14ms_pObjectPoolE", nullptr);
+    WorldAdd = (void (*)(void*))xdl_sym(g_game, "_ZN6CWorld3AddEP7CEntity", nullptr);
+    WorldRemove = (void (*)(void*))xdl_sym(g_game, "_ZN6CWorld6RemoveEP7CEntity", nullptr);
+    RemoveCarGenerators = (void (*)(uint8_t))xdl_sym(g_game, "_ZN17CTheCarGenerators19RemoveCarGeneratorsEh", nullptr);
+    if (iplPool && buildingPool && dummyPool && objectPool && WorldAdd && WorldRemove && RemoveCarGenerators)
+        Hook("_ZN9CIplStore9RemoveIplEi", RemoveIpl, &RemoveIpl_orig);
+    else
+        LOG("Buildings, Dummys: CIplStore::RemoveIpl's symbols not found; keep them at 32767");
     Hook("_ZN6CPools9GetPedRefEP4CPed", PedRef, &PedRef_orig);
     Hook("_ZN6CPools13GetVehicleRefEP8CVehicle", VehicleRef, &VehicleRef_orig);
     Hook("_ZN6CPools12GetObjectRefEP7CObject", ObjectRef, &ObjectRef_orig);
@@ -1150,11 +2006,11 @@ __attribute__((constructor)) static void OpenLAInit()
     SetupCache();
     SetupTextures();
     Streaming::Setup();
-    if (ReadRelocations())
+    if (relocations)
     {
         for (auto& def : arrays) Move(def);
         SetupImgs();
     }
     else
-        LOG("no relocation table; render lists and IMG archives left as they are");
+        LOG("no relocation table; model ids, render lists and IMG archives left as they are");
 }
