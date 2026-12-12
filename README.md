@@ -37,6 +37,7 @@ The pools of `[SALIMITS]`, with the same keys and values as the PC version (`unl
 | WorldSize (map size in units; off by default; sectors cost N x N x 16 bytes, 16 MB at 51200) | 6000 | 51200 |
 | Paths (fastman92 FLA4 path nodes, e.g. Project Eagle's paths.img; off by default) | game's | FLA4 file |
 | ModelIds (IDE model ids; off by default, as it moves the TXD and later streaming ids) | 20000 | 26432 |
+| ColSlots (COL files; the stock map uses 252; off by default; each slot past 255 is one model id fewer) | 255 | 4095 |
 | ImgArchives (IMG archives: gta.dat's IMG lines and Mod Loader's; each under 2 GB) | 8 | 127 |
 | TextureStreamRate (how fast full-size textures replace the small ones, x 512000 texels/s) | 1 | 8 (default) |
 | TextureStreamTexels (millions of full-size texels kept loaded) | 45 | auto: RAM / 64 bytes, up to 512 |
@@ -88,6 +89,15 @@ and the type bases move up by the extra model count: 182 `mov` constants in 95 f
 int16, so 26432 is the ceiling: the increase goes in steps of 32, since loops the compiler unrolled (`LoadScene` walks every streaming id two at a time) count down to exactly 0. `CStreaming::Save`/`Load` keep 26316 entries, so saves stay compatible. A moved
 array's exported symbol is pointed at the new one, so plugins that look it up later get it; plugins that looked it up
 before the adjuster loaded keep reading the old one, which only covers ids under 20000.
+
+`ColSlots`: `CColStore`'s pool holds 255 COL files, the stock map uses 252, and the game walks the slots in loops
+bounded by `cmp #0xff`. After `CColStore::Initialise` the pool gets the new size (keeping slot 0), and the 12 loop
+bounds and range checks are raised (`ConvertBufferToObject`'s `id - 25000 <= 254`). Each `CColModel` names its slot in
+a byte at +0x28, followed by a flags byte and 6 bytes of padding; so does each 48-byte entry of the collision cache
+(+0x2c). Those become halfwords in the padding (+0x2a, +0x2e): each `ldrb`/`strb` of them is turned into the same-size
+`ldrh`/`strh` (14 sites in the COL loaders, `CColStore`, `CObject`, `CFileLoader::LoadObjectInstance` and `CColAccel`)
+and two `and #0xff` of the slot number into `#0xffff`. COL streaming ids are 25000 + slot, so IPL and everything after
+move up as with ModelIds, out of the same int16 room: ModelIds' ceiling drops by the slots added.
 
 `WorldSize`: the world is 120 x 120 sectors of 50 units (`CWorld::ms_aSectors`, moved through the GOT). About 70
 functions compute sectors inline (clamp to +-3000, divide by 50, add 60.0, clamp to 119, row x 120 as

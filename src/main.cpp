@@ -455,9 +455,13 @@ namespace
         { "PedModels",          "_ZN10CModelInfo11AddPedModelEi",          120,  278,   20000 },
     };
     constexpr int kModelIdsVanilla = 20000, kStreamIdsVanilla = 26316;          // see ModelIds below
-    // 26432: CStreamingInfo links are int16, and ModelIds grows in steps of 32 (SetupModelIds)
+    // 26432: CStreamingInfo links are int16, and ModelIds grows in steps of 32 (SetupModelIds); ColSlots takes from
+    // the same room
     constexpr int kModelIdsCeiling = kModelIdsVanilla + ((32767 - kStreamIdsVanilla) & ~31);
+    constexpr int kColSlotsVanilla = 255, kColSlotsCeiling = 4095;     // cmp immediates of the slot loops: 12 bits
     int modelIds = kModelIdsVanilla;     // CModelInfo::ms_modelInfoPtrs, as the game uses it
+    int colSlots = kColSlotsVanilla;     // CColStore::ms_pColPool's size
+    int colDelta = 0;                    // extra streaming ids before IPL: IPL, DAT, IFP, RRR and SCM move up by this too
     void** modelInfoPtrs;
 
     // adrp xN, page / add xN, xN, #lo / mov w10, #size among the first instructions of an Add function
@@ -799,7 +803,7 @@ namespace
     // constants in the functions below (taken from this build's code; each count is checked before anything is
     // written), plus a few byte offsets into ms_aInfoForModel. CStreamingInfo links are int16: all ids stay under
     // 32768. CStreaming::Save and Load keep 26316 entries, so saves stay compatible.
-    int32_t modelIdsSetting = 0;
+    int32_t modelIdsSetting = 0, colSlotsSetting = 0;
     struct MovSite { const char* function; int32_t value; uint8_t count; };
     const MovSite kMovSites[] =
     {
@@ -936,6 +940,120 @@ namespace
                CollectMovs(out, "_ZN21CModelInfoAccelerator3EndEPc", 41100, 1, lsl16);
     }
 
+    // ---- collision slots (ColSlots) ----
+    // CColStore keeps 255 slots (one per COL file; the stock map uses 252) in a pool CColStore::Initialise makes, and
+    // walks them in loops bounded by "cmp xN, #0xff". Each CColModel names its slot in a byte (+0x28, then a flags
+    // byte, then 6 bytes of padding before its data pointer), as does each entry of the collision cache (CColAccel,
+    // 48 bytes: model id at +0x28, slot +0x2c, flag +0x2d). Those bytes become halfwords in the padding (+0x2a, and
+    // +0x2e in the cache): each ldrb/strb of them is the same-size ldrh/strh, and the two "and #0xff" of the slot
+    // number become #0xffff. COL streaming ids are 25000 + slot, so everything after them (IPL ...) moves up.
+    struct Widen { const char* function; uint32_t from, to; int count; bool colModelBase; };
+    const Widen kColWiden[] =
+    {
+        { "_ZN9CColModelC2Ev", 0x28, 0x2a, 1, false },
+        { "_ZN11CFileLoader17LoadCollisionFileEPhjh", 0x28, 0x2a, 1, false },
+        { "_ZN11CFileLoader17LoadCollisionFileEPKch", 0x28, 0x2a, 1, false },
+        { "_ZN11CFileLoader26LoadCollisionFileFirstTimeEPhjh", 0x28, 0x2a, 1, false },
+        { "_ZN9CColStore13RemoveColSlotEi", 0x28, 0x2a, 1, true },      // its other ldrb #0x28 is the slot's loaded flag
+        { "_ZN9CColStore9RemoveColEi", 0x28, 0x2a, 1, true },
+        { "_ZN11CFileLoader18LoadObjectInstanceEP19CFileObjectInstancePKc", 0x28, 0x2a, 2, false },  // grows the slot's area
+        { "_ZN7CObject4InitEv", 0x28, 0x2a, 1, true },
+        { "_ZN7CObjectD2Ev", 0x28, 0x2a, 1, true },
+        { "_ZN9CColAccel11addCacheColEiRK9CColModel", 0x28, 0x2a, 1, false },
+        { "_ZN9CColAccel11addCacheColEiRK9CColModel", 0x2c, 0x2e, 1, false },
+        { "_ZN9CColAccel12cacheLoadColEv", 0x28, 0x2a, 1, false },
+        { "_ZN9CColAccel12cacheLoadColEv", 0x2c, 0x2e, 2, false },
+    };
+    struct SlotCmp { const char* function; uint32_t value; int count; };
+    const SlotCmp kColCmps[] =
+    {
+        { "_ZN9CColStore8ShutdownEv", 0xff, 1 },
+        { "_ZN9CColStore13LoadCollisionE7CVectorb", 0xff, 1 },
+        { "_ZN9CColStore25EnsureCollisionIsInMemoryERK7CVector", 0xff, 1 },
+        { "_ZN9CColStore16RequestCollisionERK7CVectori", 0xff, 1 },
+        { "_ZN9CColStore18HasCollisionLoadedERK7CVectori", 0xff, 2 },
+        { "_ZN9CColStore18HasCollisionLoadedERK7CVectori", 0xfe, 1 },
+        { "_ZN9CColStore18RemoveAllCollisionEv", 0xff, 1 },
+        { "_ZN9CColStore20LoadAllBoundingBoxesEv", 0xff, 1 },
+        { "_ZN9CColStore16LoadAllCollisionEv", 0xff, 1 },
+        { "_ZN9CColStore24BoundingBoxesPostProcessEv", 0xff, 1 },
+        { "_ZN10CStreaming21ConvertBufferToObjectEPcii", 0xfe, 1 },     // id - 25000 <= 254: a COL file
+    };
+
+    // ldrb/strb (unsigned offset) at `from` -> ldrh/strh at `to`; with colModelBase only those whose base register was
+    // loaded from +0x30 (CBaseModelInfo's CColModel pointer) in the 4 instructions before
+    bool CollectWiden(std::vector<Patch>& out, const Widen& w)
+    {
+        size_t n; auto f = Function(w.function, &n);
+        int found = 0;
+        for (size_t i = 0; f && i < n; i++)
+        {
+            uint32_t op = f[i] & 0xffc00000;
+            if ((op != 0x39400000 && op != 0x39000000) || (f[i] >> 10 & 0xfff) != w.from) continue;
+            uint32_t base = f[i] >> 5 & 31;
+            if (w.colModelBase)
+            {
+                bool ok = false;
+                for (size_t j = i >= 4 ? i - 4 : 0; j < i; j++)
+                    ok |= (f[j] & 0xffc00000) == 0xf9400000 && (f[j] & 31) == base && (f[j] >> 10 & 0xfff) == 0x30 / 8;
+                if (!ok) continue;
+            }
+            out.push_back({ f + i, (op | 0x40000000) | (w.to / 2) << 10 | (f[i] & 0x3ff) });
+            found++;
+        }
+        if (found != w.count) LOG("ColSlots: %s has %d byte accesses at +0x%x, expected %d", w.function, found, w.from, w.count);
+        return found == w.count;
+    }
+
+    // "and xD/wD, xN/wN, #0xff" -> #0xffff (logical immediate: imms 7 -> 15) on the first of `count` such masks, the
+    // slot's (LoadCollisionFile's second masks a bool)
+    bool CollectMask(std::vector<Patch>& out, const char* function, int count)
+    {
+        size_t n; auto f = Function(function, &n);
+        int found = 0;
+        for (size_t i = 0; f && i < n; i++)
+            if ((f[i] & 0x7f800000) == 0x12000000 && (f[i] >> 16 & 0x3f) == 0 && (f[i] >> 10 & 0x3f) == 7
+                && (f[i] >> 22 & 1) == f[i] >> 31)     // N = sf: 0xff in a 32- or 64-bit register
+                if (!found++) out.push_back({ f + i, (f[i] & ~(0x3fu << 10)) | 15u << 10 });
+        if (found != count) LOG("ColSlots: %s has %d byte masks, expected %d", function, found, count);
+        return found == count;
+    }
+
+    // "cmp xN/wN, #value" -> #value + add
+    bool CollectCmp(std::vector<Patch>& out, const SlotCmp& c, uint32_t add)
+    {
+        size_t n; auto f = Function(c.function, &n);
+        int found = 0;
+        for (size_t i = 0; f && i < n; i++)
+            if ((f[i] & 0x7fc0001f) == 0x7100001f && (f[i] >> 10 & 0xfff) == c.value)
+            {
+                out.push_back({ f + i, (f[i] & ~(0xfffu << 10)) | (c.value + add) << 10 });
+                found++;
+            }
+        if (found != c.count) LOG("ColSlots: %s has %d of cmp #0x%x, expected %d", c.function, found, c.value, c.count);
+        return found == c.count;
+    }
+
+    // after CColStore::Initialise made its 255 slots (slot 0, "generic", in use), the pool gets colSlots
+    void (*ColInit_orig)();
+    void ColInit()
+    {
+        ColInit_orig();
+        auto var = (CPool**)xdl_sym(g_game, "_ZN9CColStore11ms_pColPoolE", nullptr);
+        CPool* pool = var ? *var : nullptr;
+        if (!pool || pool->size != kColSlotsVanilla || pool->size >= colSlots) return;
+        auto objects = new uint8_t[(size_t)colSlots * 44];
+        auto flags = new uint8_t[colSlots];
+        memcpy(objects, pool->objects, (size_t)pool->size * 44);
+        memcpy(flags, pool->flags, pool->size);
+        memset(flags + pool->size, 0x80, colSlots - pool->size);
+        delete[] pool->objects;
+        delete[] pool->flags;
+        pool->objects = objects;
+        pool->flags = flags;
+        pool->size = colSlots;
+    }
+
     void SetupModelIds()
     {
         std::vector<Patch> accel;
@@ -944,36 +1062,56 @@ namespace
         else
             LOG("Model accelerator: code changed, left as it is");
 
-        if (modelIdsSetting == 0) return;
-        int want = modelIdsSetting < 0 ? kModelIdsCeiling : std::min(modelIdsSetting, kModelIdsCeiling);
         // Loops the compiler unrolled step through the arrays 2 or more at a time down to exactly 0 (LoadScene: 2 per
-        // turn over all 26,316 streaming ids): a multiple of 32 keeps every count's remainder as the game's
-        int delta = (want - kModelIdsVanilla) & ~31;
+        // turn over all 26,316 streaming ids): steps of 32 keep every count's remainder as the game's.
+        // ColSlots first: its extra ids come out of ModelIds' room.
+        int cols = colSlotsSetting < 0 ? kColSlotsCeiling : std::min(colSlotsSetting, kColSlotsCeiling);
+        int cdelta = cols > kColSlotsVanilla ? std::min((cols - kColSlotsVanilla + 31) & ~31, kColSlotsCeiling - kColSlotsVanilla) : 0;
+        int ceiling = kModelIdsCeiling - cdelta;
+        int want = modelIdsSetting == 0 ? kModelIdsVanilla : modelIdsSetting < 0 ? ceiling : std::min(modelIdsSetting, ceiling);
+        if (modelIdsSetting > ceiling) LOG("ModelIds: %d asked, %d fit beside ColSlots", modelIdsSetting, ceiling);
+        int delta = std::max(0, (want - kModelIdsVanilla) & ~31);
         want = kModelIdsVanilla + delta;
-        if (delta <= 0) return;
+        int total = delta + cdelta;      // ids after the COL slots move up by both
+        if (total <= 0) return;
         std::vector<Patch> code;
         bool ok = true;
         for (auto& s : kMovSites)
+        {
+            int add = std::abs(s.value) >= 25254 ? total : delta;      // 25254: the last COL id, IPL base - 1
             ok &= CollectMovs(code, s.function, s.value, s.count,
-                              [delta](uint32_t old, int32_t v) { return EncodeMov(old, v < 0 ? v - delta : v + delta); });
-        ok = ok && CollectPairs(code, "_ZN10CStreaming5Init2Ev", { 400016, 526240, 526260, 526280, 526300 }, delta * 20)
+                              [add](uint32_t old, int32_t v) { return EncodeMov(old, v < 0 ? v - add : v + add); });
+        }
+        ok = ok && CollectPairs(code, "_ZN10CStreaming5Init2Ev", { 400016 }, delta * 20)
+                && CollectPairs(code, "_ZN10CStreaming5Init2Ev", { 526240, 526260, 526280, 526300 }, total * 20)
                 && CollectPairs(code, "_ZN10CModelInfo10InitialiseEv", { 160000 }, delta * 8)
-                && CollectListHeads(code, delta);
+                && CollectListHeads(code, total);
         for (auto f : { "_ZN9CIplStore8ShutdownEv", "_ZN9CIplStore13RemoveAllIplsEv", "_ZN9CIplStore21EnsureIplsAreInMemoryERK7CVector",
-                        "_ZN9CColStore25EnsureCollisionIsInMemoryERK7CVector", "_ZN9CColStore18RemoveAllCollisionEv",
                         "_ZN17CScriptsForBrains41HasAttractorScriptBrainWithThisNameLoadedEPKc",
                         "_ZN14CRunningScript25ProcessCommands2200To2299Ei" })
+            ok = ok && CollectFolded(code, f, total * 20);
+        for (auto f : { "_ZN9CColStore25EnsureCollisionIsInMemoryERK7CVector", "_ZN9CColStore18RemoveAllCollisionEv" })
             ok = ok && CollectFolded(code, f, delta * 20);
-        if (!ok) { LOG("ModelIds: code changed, left at %d", kModelIdsVanilla); return; }
+        if (cdelta)
+        {
+            for (auto& w : kColWiden) ok = ok && CollectWiden(code, w);
+            for (auto& c : kColCmps) ok = ok && CollectCmp(code, c, cdelta);
+            ok = ok && CollectMask(code, "_ZN11CFileLoader17LoadCollisionFileEPhjh", 2)
+                    && CollectMask(code, "_ZN11CFileLoader26LoadCollisionFileFirstTimeEPhjh", 1);
+        }
+        if (!ok) { LOG("ModelIds/ColSlots: code changed, left at %d model ids, %d COL slots", kModelIdsVanilla, kColSlotsVanilla); return; }
 
         ArrayDef ptrs { "ModelIds", "_ZN10CModelInfo16ms_modelInfoPtrsE", 8, kModelIdsVanilla, (uint32_t)want, want };
         ArrayDef infos { "ModelIds (streaming)", "_ZN10CStreaming16ms_aInfoForModelE", 20, kStreamIdsVanilla,
-                         (uint32_t)(kStreamIdsVanilla + delta), kStreamIdsVanilla + delta };
-        if (!Move(ptrs) || !Move(infos)) return;      // a bigger array alone is harmless
+                         (uint32_t)(kStreamIdsVanilla + total), kStreamIdsVanilla + total };
+        if ((delta && !Move(ptrs)) || !Move(infos)) return;      // a bigger array alone is harmless
         for (auto& p : code)
             if (!WriteCode(p.p, &p.insn, 1)) { LOG("ModelIds: cannot write code"); abort(); }   // half done
         modelIds = want;
-        LOG("ModelIds: %d -> %d (%zu code sites); TXD ids start at %d", kModelIdsVanilla, want, code.size(), want);
+        colSlots = kColSlotsVanilla + cdelta;
+        colDelta = cdelta;
+        LOG("ModelIds: %d -> %d, ColSlots: %d -> %d (%zu code sites); TXD ids start at %d", kModelIdsVanilla, want,
+            kColSlotsVanilla, colSlots, code.size(), want);
     }
 
     // ---- world size (WorldSize) ----
@@ -1610,7 +1748,7 @@ namespace
         HashTree(mods, mods.size());
         auto game = mods.substr(0, mods.rfind('/'));
         HashTree(game + "/data", game.size());
-        cacheKey = g_hash;
+        cacheKey = g_hash ^ (uint64_t)colSlots * 0x9e3779b97f4a7c15ull;     // ColSlots changes the cache's entries
         uint64_t saved = 0;
         if (FILE* f = fopen(cacheKeyPath, "rb")) { if (fread(&saved, sizeof saved, 1, f) != 1) saved = 0; fclose(f); }
         if (saved == cacheKey || !*cacheFlag) return startCache_orig();
@@ -1652,7 +1790,7 @@ namespace
     namespace Streaming
     {
         const int kModels = kModelIdsCeiling, kAnims = 180;    // arrays sized for any ModelIds; modelIds is the count
-        int AnimFirst() { return 25575 + modelIds - kModelIdsVanilla; }
+        int AnimFirst() { return 25575 + modelIds - kModelIdsVanilla + colDelta; }
         const size_t kInfoSize = 20;                // CStreamingInfo: next (int16 index) +0, flags +6, size +0xc, state +0x10
         const size_t kInfoNext = 0, kInfoFlags = 6, kInfoSectors = 0xc, kInfoState = 0x10;
         const int kGameRequired = 2, kMissionRequired = 4, kKeepInMemory = 8, kPriority = 0x10, kLoadingScene = 0x20;
@@ -1882,6 +2020,9 @@ namespace
         "; TXD and later streaming ids up by as much, for this game only: saves and other mods keep working, but a mod\n"
         "; that assumes model ids end at 20000 won't see the new ones.\n"
         "ModelIds = 0\n"
+        "; Collision slots (COL files; the stock map uses 252 of the game's 255). Up to 4095, in steps of 32: their\n"
+        "; streaming ids come out of ModelIds' room (each slot past 255 is one model id fewer). Off when 0.\n"
+        "ColSlots = 0\n"
         "; World size in units (the game's 6000, +-3000, when 0): 12800, 25600 or 51200 (unlimited). For maps past\n"
         "; the original one; costs N x N x 16 bytes for the sectors (16 MB at 51200). Paths, water, radar and zones\n"
         "; keep the old area.\n"
@@ -1950,6 +2091,8 @@ namespace
             if (!strcasecmp(key, "Paths")) snprintf(pathsSetting, sizeof pathsSetting, "%s", val);
             if (!strcasecmp(key, "WorldSize"))
                 worldSetting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
+            if (!strcasecmp(key, "ColSlots"))
+                colSlotsSetting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
             if (!strcasecmp(key, "ModelIds"))
                 modelIdsSetting = !strcasecmp(val, "unlimited") ? -1 : std::max(0, atoi(val));
             if (!strcasecmp(key, "ImgArchives"))
@@ -1978,6 +2121,7 @@ __attribute__((constructor)) static void OpenLAInit()
     if (relocations) { SetupModelIds(); SetupWorld(); }
     SetupPaths();
     Hook(kPools, Pools, &Pools_orig);
+    if (colSlots > kColSlotsVanilla) Hook("_ZN9CColStore10InitialiseEv", ColInit, &ColInit_orig);
     if ((GetFirstAtomic = (void* (*)(void*))xdl_sym(g_game, "_Z14GetFirstAtomicP7RpClump", nullptr)))
         Hook("_Z8sortLODsPKvS0_", SortLods, &sortLODs_orig);
     iplPool = (CPool**)xdl_sym(g_game, "_ZN9CIplStore8ms_pPoolE", nullptr);

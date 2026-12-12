@@ -162,7 +162,7 @@ def main():
     ap.add_argument('--reserve-ide', action='append', default=[], help='IDE files or folders of other mods: their ids and names are kept free')
     ap.add_argument('--first-id', type=int, default=20000)
     ap.add_argument('--last-id', type=int, default=26431, help='highest id: ModelIds - 1 (the adjuster allows up to 26432)')
-    ap.add_argument('--col-files', type=int, default=1, help='COL files to merge the collision models into (the stock game leaves 3 of 255 COL slots free)')
+    ap.add_argument('--col-files', type=int, default=1, help='COL files to merge the collision models into (the stock game leaves 3 of 255 COL slots free; more with the adjuster\'s ColSlots)')
     ap.add_argument('--max-tex', type=int, default=1024, help='largest texture side; bigger ones are halved')
     ap.add_argument('--txdpng', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'txdpng'))
     ap.add_argument('--jobs', type=int, default=os.cpu_count())

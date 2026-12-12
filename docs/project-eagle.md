@@ -55,7 +55,7 @@ B first: it can run a playable subset early and every limit below is needed by b
    ran it past the table). Project
    Eagle has 59,503 distinct ids, so the converter (phase 6) still has to renumber and drop unused ones. Also fixed:
    the model accelerator's 20,550-entry array, which Project Eagle's 67,193 DFF entries would overflow.
-   Not done: TXD/COL/IPL slot counts (5,000 / 255 / 256) stay; the converter merges files to fit.
+   COL slots: `ColSlots`, up to 4095 (tested at 511). TXD and IPL slot counts (5,000 / 256) stay.
 3. **World size** (done for the world itself, `WorldSize`, tested on the phone at 51,200 with a model and its
    collision at (15000, 8000): CJ stands on it, no crash; the stock map is unchanged). Project Eagle's placements
    span x -4,000..20,000 and y -12,000..13,300 (2 of 108,346 beyond +-24,000), so 51,200 (+-25,600) covers it.
@@ -108,7 +108,8 @@ B first: it can run a playable subset early and every limit below is needed by b
      model is in the Android images) and gives every other placed model a new id from `--first-id` (20,000) up;
      models whose name the game already uses are renamed `pe<hex>`. Liberty: 97 stock models kept, 2,665 new ids.
    - copies the DFFs into one IMG per source IMG and merges their collision models into `--col-files` COL files
-     (default 1): the game has 255 COL slots and uses 252, Project Props 4 takes 2 more.
+     (default 1): the game has 255 COL slots and uses 252, Project Props 4 takes 2 more. With the adjuster's
+     `ColSlots` (tested at 511 with Liberty in 20 COL files, slots 254..273) each region can have many.
    - turns the TXDs the models use into one texture database per IMG (`texdb/<IMG>/<IMG>.txt`, `src/*.png`).
      Textures of the same name with different pixels get `<name>_<hash>` and the DFFs are rewritten to match; case
      variants become aliases. Textures over `--max-tex` (1024) are halved, sides that are not a power of two scaled
